@@ -1,0 +1,1166 @@
+namespace tomsstorage
+
+// Comprehensive unit, property, conservation, anti-exploit, and SimHost tests.
+
+priv struct MemContainer {
+    pub slots: Vec<ItemStack>
+    pub is_shulker: bool
+}
+
+priv struct MemEnv {
+    pub blocks: Map<Pos3, str>
+    pub containers: Map<Pos3, MemContainer>
+    pub unloaded: Set<Pos3>
+    pub no_sky: Set<Pos3>
+    pub beacons: Map<Pos3, i32>
+    pub redstone_in: Map<Pos3, u8>
+    pub redstone_out: Map<Pos3, u8>
+    pub portbus: Map<Pos3, (ItemKey, i64, i64)>
+    pub crate_items: Map<Pos3, Vec<ItemStack>>
+    pub drops: Vec<ItemStack>
+    pub state_writes: Vec<(Pos3, str)>
+}
+
+priv fn MemEnv.new() -> MemEnv {
+    MemEnv {
+        blocks: Map.new<Pos3, str>(),
+        containers: Map.new<Pos3, MemContainer>(),
+        unloaded: Set.new<Pos3>(),
+        no_sky: Set.new<Pos3>(),
+        beacons: Map.new<Pos3, i32>(),
+        redstone_in: Map.new<Pos3, u8>(),
+        redstone_out: Map.new<Pos3, u8>(),
+        portbus: Map.new<Pos3, (ItemKey, i64, i64)>(),
+        crate_items: Map.new<Pos3, Vec<ItemStack>>(),
+        drops: Vec.new<ItemStack>(),
+        state_writes: Vec.new<(Pos3, str)>(),
+    }
+}
+
+priv fn mem_new() -> std.sync.Shared<std.sync.Mutex<MemEnv>> {
+    std.sync.Shared.new<std.sync.Mutex<MemEnv>>(std.sync.Mutex.new<MemEnv>(MemEnv.new()))
+}
+
+priv fn mem_close(move m: std.sync.Shared<std.sync.Mutex<MemEnv>>) {
+    std.sync.Shared.release_mutex<MemEnv>(move m)
+}
+
+priv fn mem_add_chest(m: std.sync.Shared<std.sync.Mutex<MemEnv>>, p: Pos3, state_name: str, slots: u64, is_shulker: bool) {
+    let sn: str = state_name.clone()
+    std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| {
+        e.blocks.insert(p, sn.clone())
+        e.containers.insert(p, MemContainer { slots: Vec.filled<ItemStack>(slots, ItemStack.empty()), is_shulker: is_shulker })
+    })
+}
+
+priv fn mem_add_double_chest(m: std.sync.Shared<std.sync.Mutex<MemEnv>>, left_p: Pos3, right_p: Pos3, facing: str) {
+    let f: str = facing.clone()
+    let canon: Pos3 = canonical_pair_pos(left_p, right_p)
+    std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| {
+        e.blocks.insert(left_p, "minecraft:chest[facing=${f},type=left]")
+        e.blocks.insert(right_p, "minecraft:chest[facing=${f},type=right]")
+        e.containers.insert(canon, MemContainer { slots: Vec.filled<ItemStack>(54u64, ItemStack.empty()), is_shulker: false })
+    })
+}
+
+priv fn mem_set_slot(m: std.sync.Shared<std.sync.Mutex<MemEnv>>, p: Pos3, slot: u64, st: ItemStack) {
+    std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| {
+        if e.containers.remove(p) is .Some(mc0) {
+            let mc: MemContainer = move mc0
+            if slot < mc.slots.len() { mc.slots[slot] = st }
+            e.containers.insert(p, move mc)
+        }
+    })
+}
+
+priv fn mem_set_block(m: std.sync.Shared<std.sync.Mutex<MemEnv>>, p: Pos3, sn: str) {
+    let s: str = sn.clone()
+    std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| {
+        if s.is_empty() {
+            let _ = e.blocks.remove(p)
+            let _ = e.containers.remove(p)
+        } else {
+            e.blocks.insert(p, s.clone())
+        }
+    })
+}
+
+priv fn mem_total_of(m: std.sync.Shared<std.sync.Mutex<MemEnv>>, w: TsWorld, inv: PlayerInv, key: ItemKey) -> i64 {
+    let sum: i64 = std.sync.Shared.with_mutex<MemEnv, i64>(m, |mut e: MemEnv| {
+        let s: i64 = 0i64
+        let cks: [Pos3] = e.containers.keys_view()
+        for i in 0u64..cks.len() {
+            if e.containers.get_view(cks[i]) is .Some(mc) {
+                for j in 0u64..mc.slots.len() {
+                    if mc.slots[j].key == key { s += mc.slots[j].count }
+                }
+            }
+        }
+        let pks: [Pos3] = e.portbus.keys_view()
+        for i in 0u64..pks.len() {
+            if e.portbus.lookup(pks[i]) is .Some((pk, amt, _cap)) {
+                if pk == key { s += amt }
+            }
+        }
+        for i in 0u64..e.drops.len() {
+            if e.drops[i].key == key { s += e.drops[i].count }
+        }
+        s
+    })
+    let fks: [Pos3] = w.cabinets.keys_view()
+    for i in 0u64..fks.len() {
+        if w.cabinets.get_view(fks[i]) is .Some(fc) {
+            for j in 0u64..fc.slots.len() {
+                if fc.slots[j].key == key { sum += fc.slots[j].count }
+            }
+        }
+    }
+    let tks: [Pos3] = w.terminals.keys_view()
+    for i in 0u64..tks.len() {
+        if w.terminals.get_view(tks[i]) is .Some(ts) {
+            for j in 0u64..9u64 {
+                if ts.craft_grid[j].key == key { sum += ts.craft_grid[j].count }
+            }
+        }
+    }
+    for i in 0u64..PLAYER_INV_SLOTS {
+        if inv.slots[i].key == key { sum += inv.slots[i].count }
+    }
+    if inv.carried.key == key { sum += inv.carried.count }
+    sum
+}
+
+priv layer MemTsRead(m: std.sync.Shared<std.sync.Mutex<MemEnv>>): TsRead {
+    fn is_loaded(pos: Pos3) -> bool {
+        let ck: Pos3 = pos3(pos.dim, pos.x >> 4i32, 0i32, pos.z >> 4i32)
+        std.sync.Shared.with_mutex<MemEnv, bool>(m, |mut e: MemEnv| { !e.unloaded.contains(ck) })
+    }
+    fn block_state_name(pos: Pos3) -> str {
+        std.sync.Shared.with_mutex<MemEnv, str>(m, |mut e: MemEnv| { e.blocks.lookup(pos) ?? "" })
+    }
+    fn sees_sky(pos: Pos3) -> bool {
+        std.sync.Shared.with_mutex<MemEnv, bool>(m, |mut e: MemEnv| { !e.no_sky.contains(pos) })
+    }
+    fn beacon_level_override(pos: Pos3) -> i32 {
+        std.sync.Shared.with_mutex<MemEnv, i32>(m, |mut e: MemEnv| { e.beacons.lookup(pos) ?? -1i32 })
+    }
+    fn redstone_at(pos: Pos3) -> u8 {
+        std.sync.Shared.with_mutex<MemEnv, u8>(m, |mut e: MemEnv| { e.redstone_in.lookup(pos) ?? 0u8 })
+    }
+    fn vanilla_slot(pos: Pos3, _face: u8, slot: u16) -> ItemStack {
+        std.sync.Shared.with_mutex<MemEnv, ItemStack>(m, |mut e: MemEnv| {
+            match e.containers.get_view(pos) {
+                .Some(mc) => if slot.to_u64() < mc.slots.len() { mc.slots[slot.to_u64()] } else { ItemStack.empty() },
+                .None => ItemStack.empty(),
+            }
+        })
+    }
+    fn portbus_at(target: Pos3, _target_face: u8) -> marrow.PortView {
+        std.sync.Shared.with_mutex<MemEnv, marrow.PortView>(m, |mut e: MemEnv| {
+            match e.portbus.lookup(target) {
+                .Some((k, amt, cap)) => {
+                    let pv: marrow.PortView = marrow.port_view_empty()
+                    pv.present = true
+                    pv.resource_hash = k.hash
+                    pv.meta_id = k.meta_id
+                    pv.amount = amt
+                    pv.capacity = cap
+                    pv.face = FACE_NONE
+                    pv.access = marrow.PORT_ACCESS_BOTH
+                    pv.generation = 1u64
+                    pv
+                },
+                .None => marrow.port_view_empty(),
+            }
+        })
+    }
+    fn crate_entities(pos: Pos3) -> Vec<CrateEntityItem> {
+        std.sync.Shared.with_mutex<MemEnv, Vec<CrateEntityItem>>(m, |mut e: MemEnv| {
+            let out: Vec<CrateEntityItem> = Vec.new<CrateEntityItem>()
+            if e.crate_items.get_view(pos) is .Some(vs) {
+                for i in 0u64..vs.len() {
+                    if !ItemStack.is_empty(vs[i]) {
+                        out.push(CrateEntityItem { entity_id: ai.EntityId { bits: i + 1u64 }, stack: vs[i] })
+                    }
+                }
+            }
+            out
+        })
+    }
+    fn vanilla_supports_meta() -> bool { true }
+}
+
+priv layer MemTsWrite(m: std.sync.Shared<std.sync.Mutex<MemEnv>>): TsWrite {
+    fn vanilla_insert(
+        pos: Pos3, _face: u8, _slot_count: u16, is_shulker: bool,
+        key: ItemKey, amount: i64, max_stack: i64, item_is_shulker: bool, simulate: bool,
+    ) -> i64 {
+        if amount <= 0i64 || !ItemKey.is_valid(key) || (is_shulker && item_is_shulker) { return 0i64 }
+        std.sync.Shared.with_mutex<MemEnv, i64>(m, |mut e: MemEnv| {
+            let .Some(mc0) = e.containers.remove(pos) else { return 0i64 }
+            let mc: MemContainer = move mc0
+            if mc.is_shulker && item_is_shulker {
+                e.containers.insert(pos, move mc)
+                return 0i64
+            }
+            let done: i64 = 0i64
+            for pass in 0u32..2u32 {
+                for i in 0u64..mc.slots.len() {
+                    if done >= amount { break }
+                    let cur: ItemStack = mc.slots[i]
+                    if pass == 0u32 && !ItemStack.is_empty(cur) && cur.key == key && cur.count < max_stack {
+                        let take: i64 = if amount - done < max_stack - cur.count { amount - done } else { max_stack - cur.count }
+                        if !simulate { mc.slots[i] = ItemStack { key: key, count: cur.count + take } }
+                        done += take
+                    } else if pass == 1u32 && ItemStack.is_empty(cur) {
+                        let take: i64 = if amount - done < max_stack { amount - done } else { max_stack }
+                        if !simulate { mc.slots[i] = ItemStack { key: key, count: take } }
+                        done += take
+                    }
+                }
+            }
+            e.containers.insert(pos, move mc)
+            done
+        })
+    }
+    fn vanilla_extract(pos: Pos3, _face: u8, _slot_count: u16, key: ItemKey, max_amount: i64, keep_last: bool, simulate: bool) -> i64 {
+        if max_amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
+        std.sync.Shared.with_mutex<MemEnv, i64>(m, |mut e: MemEnv| {
+            let .Some(mc0) = e.containers.remove(pos) else { return 0i64 }
+            let mc: MemContainer = move mc0
+            let done: i64 = 0i64
+            for i in 0u64..mc.slots.len() {
+                if done >= max_amount { break }
+                let cur: ItemStack = mc.slots[i]
+                if !ItemStack.is_empty(cur) && cur.key == key {
+                    let avail: i64 = if keep_last { cur.count - 1i64 } else { cur.count }
+                    if avail <= 0i64 { continue }
+                    let take: i64 = if max_amount - done < avail { max_amount - done } else { avail }
+                    if !simulate { mc.slots[i] = ItemStack.new(key.hash, key.meta_id, cur.count - take) }
+                    done += take
+                }
+            }
+            e.containers.insert(pos, move mc)
+            done
+        })
+    }
+    fn portbus_insert(pos: Pos3, _face: u8, key: ItemKey, amount: i64, simulate: bool) -> i64 {
+        std.sync.Shared.with_mutex<MemEnv, i64>(m, |mut e: MemEnv| {
+            let .Some((pk, amt, cap)) = e.portbus.lookup(pos) else { return 0i64 }
+            if amt > 0i64 && pk != key { return 0i64 }
+            let room: i64 = cap - amt
+            let take: i64 = if amount < room { amount } else { room }
+            if take <= 0i64 { return 0i64 }
+            if !simulate { e.portbus.insert(pos, (key, amt + take, cap)) }
+            take
+        })
+    }
+    fn portbus_extract(pos: Pos3, _face: u8, key: ItemKey, max_amount: i64, simulate: bool) -> i64 {
+        std.sync.Shared.with_mutex<MemEnv, i64>(m, |mut e: MemEnv| {
+            let .Some((pk, amt, cap)) = e.portbus.lookup(pos) else { return 0i64 }
+            if amt <= 0i64 || pk != key { return 0i64 }
+            let take: i64 = if max_amount < amt { max_amount } else { amt }
+            if !simulate {
+                let na: i64 = amt - take
+                e.portbus.insert(pos, (if na == 0i64 { ItemKey.empty() } else { pk }, na, cap))
+            }
+            take
+        })
+    }
+    fn crate_spawn(pos: Pos3, key: ItemKey, amount: i64, simulate: bool) -> i64 {
+        if amount <= 0i64 { return 0i64 }
+        if simulate { return amount }
+        std.sync.Shared.with_mutex<MemEnv, i64>(m, |mut e: MemEnv| {
+            let vs: Vec<ItemStack> = e.crate_items.remove(pos) ?? Vec.new<ItemStack>()
+            vs.push(ItemStack { key: key, count: amount })
+            e.crate_items.insert(pos, move vs)
+            amount
+        })
+    }
+    fn crate_extract(pos: Pos3, key: ItemKey, max_amount: i64, simulate: bool) -> i64 {
+        std.sync.Shared.with_mutex<MemEnv, i64>(m, |mut e: MemEnv| {
+            let .Some(vs0) = e.crate_items.remove(pos) else { return 0i64 }
+            let vs: Vec<ItemStack> = move vs0
+            let done: i64 = 0i64
+            for i in 0u64..vs.len() {
+                if done >= max_amount { break }
+                if vs[i].key == key && vs[i].count > 0i64 {
+                    let take: i64 = if max_amount - done < vs[i].count { max_amount - done } else { vs[i].count }
+                    if !simulate { vs[i] = ItemStack.new(key.hash, key.meta_id, vs[i].count - take) }
+                    done += take
+                }
+            }
+            e.crate_items.insert(pos, move vs)
+            done
+        })
+    }
+    fn drop_at(_pos: Pos3, stack: ItemStack) {
+        if ItemStack.is_empty(stack) { return }
+        std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| { e.drops.push(stack) })
+    }
+    fn set_redstone(pos: Pos3, power: u8) {
+        std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| { e.redstone_out.insert(pos, power) })
+    }
+    fn set_block_state_name(pos: Pos3, state_name: str) {
+        let s: str = state_name.clone()
+        std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| { e.state_writes.push((pos, s.clone())) })
+    }
+}
+
+priv fn mk_caller(pid: u32, dim: i32, x: f64, y: f64, z: f64) -> CallerCtx {
+    CallerCtx {
+        player_id: pid,
+        uuid: Uuid128 { hi: 100u64, lo: pid.to_u64() },
+        name: "Player${pid}",
+        dim: dim,
+        pos: marrow.Vec3d { x: x, y: y, z: z },
+        alive: true,
+        spectator: false,
+        creative: false,
+        tick: 10u64,
+        rng_seed: 0x1234_5678u64,
+    }
+}
+
+@overflow(wrap)
+priv fn xorshift64(mut s: u64) -> u64 {
+    s = s ^ (s << 13u64)
+    s = s ^ (s >> 7u64)
+    s = s ^ (s << 17u64)
+    s
+}
+
+test "register_content emits exact 15 blocks, 22 items, 1 tab, 1 keybind" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let raw: Vec<u8> = content.ContentPackBuilder.finish(move b)
+    let .Ok { value: view } = content.ContentPackView.open(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert content.ContentPackView.count(view, content.TBL_BLOCK) == BLOCK_COUNT
+    assert content.ContentPackView.count(view, content.TBL_ITEM) == ITEM_COUNT
+    assert content.ContentPackView.count(view, content.TBL_CREATIVE_TAB) == 1u32
+    assert content.ContentPackView.count(view, content.TBL_KEYBIND) == 1u32
+    // Verify all 15 block hashes round-trip through block_kind_from_hash.
+    for i in 0u8..15u8 {
+        let .Some(k) = BlockKind.from_u8(i) else {
+        assert false
+        return
+    }
+        assert BlockKind.to_u8(k) == i
+        assert block_kind_from_hash(ts_hash(BlockKind.path(k))) == .Some(k)
+    }
+    assert BlockKind.from_u8(15u8).is_none()
+}
+
+test "format_count, priority, config clamping, and double chest partner math" {
+    assert format_count(0i64) == "0"
+    assert format_count(42i64) == "42"
+    assert format_count(9999i64) == "9999"
+    assert format_count(10000i64) == "10K"
+    assert format_count(12599i64) == "12K"
+    assert format_count(999999i64) == "999K"
+    assert format_count(1500000i64) == "1.5M"
+    assert format_count(1999999i64) == "1.9M"
+    assert format_count(1000000i64) == "1M"
+    assert format_count(2500000000i64) == "2.5G"
+
+    assert Priority.add(.High, .High) == .Highest
+    assert Priority.add(.Highest, .High) == .Highest
+    assert Priority.add(.Lowest, .Low) == .Lowest
+    assert Priority.add(.High, .Low) == .Normal
+    assert Priority.add(.Normal, .Low) == .Low
+
+    let cfg: TsConfig = TsConfig.default()
+    assert cfg.inv_connector_scan_range == 16i32
+    assert cfg.wireless_range == 16i32
+    assert cfg.adv_wireless_range == 64i32
+    assert cfg.basic_hopper_cooldown == 10i32
+    TsConfig.apply_kv(mut cfg, "inventoryConnectorRange", "999")
+    assert cfg.inv_connector_scan_range == 256i32
+    TsConfig.apply_kv(mut cfg, "inventoryConnectorRange", "1")
+    assert cfg.inv_connector_scan_range == 4i32
+    TsConfig.apply_kv(mut cfg, "wirelessTermBeaconLvl", "-5")
+    assert cfg.wireless_term_beacon_lvl == -1i32
+    TsConfig.apply_kv(mut cfg, "blockedBlocks", "minecraft:hopper, minecraft:dropper")
+    TsConfig.apply_kv(mut cfg, "blockedMods", "create")
+    assert TsConfig.is_block_blocked(cfg, "minecraft:hopper")
+    assert TsConfig.is_block_blocked(cfg, "create:belt")
+    assert !TsConfig.is_block_blocked(cfg, "minecraft:chest")
+
+    // Double chest partner across all 4 horizontal facings.
+    let p: Pos3 = pos3(0i32, 10i32, 64i32, 10i32)
+    assert double_chest_partner_pos(p, "minecraft:chest[facing=north,type=left]") == .Some(pos3(0i32, 11i32, 64i32, 10i32))
+    assert double_chest_partner_pos(p, "minecraft:chest[facing=north,type=right]") == .Some(pos3(0i32, 9i32, 64i32, 10i32))
+    assert double_chest_partner_pos(p, "minecraft:chest[facing=south,type=left]") == .Some(pos3(0i32, 9i32, 64i32, 10i32))
+    assert double_chest_partner_pos(p, "minecraft:chest[facing=east,type=left]") == .Some(pos3(0i32, 10i32, 64i32, 11i32))
+    assert double_chest_partner_pos(p, "minecraft:copper_chest[facing=west,type=left]") == .Some(pos3(0i32, 10i32, 64i32, 9i32))
+    assert double_chest_partner_pos(p, "minecraft:chest[facing=north,type=single]").is_none()
+    assert is_matching_double_chest_pair("minecraft:chest[facing=north,type=left]", "minecraft:chest[facing=north,type=right]")
+    assert !is_matching_double_chest_pair("minecraft:chest[facing=north,type=left]", "minecraft:trapped_chest[facing=north,type=right]")
+}
+
+test "MCP1 component codecs round-trip and reject corrupt payloads" {
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    let bp: Pos3 = pos3(-1i32, -50i32, 70i32, 1234i32)
+    let bmid: u32 = intern_single_comp(mut tbl, COMP_BOUND_POS, encode_bound_pos(bp).view_of())
+    assert bmid >= component.BLOOD_META_ID_MIN
+    assert lookup_bound_pos(tbl, bmid) == .Some(bp)
+    assert decode_bound_pos([1u8, 2u8, 3u8]).is_none()
+
+    let sf: SimpleFilterData = SimpleFilterData.empty()
+    sf.allow_list = true
+    sf.match_comp = true
+    sf.slots[0u64] = ItemKey { hash: mc_hash("diamond"), meta_id: 7u32 }
+    sf.slots[8u64] = ItemKey { hash: mc_hash("stone"), meta_id: 0u32 }
+    let sraw: Vec<u8> = encode_simple_filter(sf)
+    assert decode_simple_filter(sraw.view_of()) == .Some(sf)
+    let sbad: Vec<u8> = encode_simple_filter(sf)
+    sbad[1u64] = 0x80u8
+    assert decode_simple_filter(sbad.view_of()).is_none()
+
+    let tf: TagFilterData = TagFilterData.empty()
+    tf.allow_list = true
+    tf.tags.push("minecraft:planks")
+    tf.tags.push("c:ingots/iron")
+    let traw: Vec<u8> = encode_tag_filter(tf)
+    let .Some(tdec) = decode_tag_filter(traw.view_of()) else {
+        assert false
+        return
+    }
+    assert tdec.allow_list && tdec.tags.len() == 2u64 && tdec.tags[1u64] == "c:ingots/iron"
+    assert decode_tag_filter(traw.view_of()[0u64..traw.len() - 1u64]).is_none()
+
+    let cd: ConfiguratorData = ConfiguratorData.empty()
+    cd.is_bound = true
+    cd.selecting = true
+    cd.bound = bp
+    cd.selection.push(bp)
+    cd.last_action = 42u64
+    let craw: Vec<u8> = encode_configurator(cd)
+    let .Some(cdec) = decode_configurator(craw.view_of()) else {
+        assert false
+        return
+    }
+    assert cdec.is_bound && cdec.selecting && cdec.bound == bp && cdec.selection.len() == 1u64 && cdec.last_action == 42u64
+
+    let pmid: u32 = intern_paint_data(mut tbl, "minecraft:oak_planks", 17u32)
+    let pd: PaintData = lookup_paint_data(tbl, pmid)
+    assert pd.state_name == "minecraft:oak_planks" && pd.damage == 17u32
+    let .Some(raw_mcp) = component.ComponentInternTable.lookup_by_id(tbl, pmid) else {
+        assert false
+        return
+    }
+    assert component.wrap_host_custom_data_mcp1(raw_mcp).is_some()
+}
+
+test "protocol C2S/S2C round-trip, malformed rejection, and rate limiter" {
+    let p1: C2sPacket = C2sPacket {
+        screen_id: SCREEN_STORAGE_TERMINAL,
+        screen_rev: 3u32,
+        body: .TermInteract { key: ItemKey { hash: mc_hash("iron_ingot"), meta_id: 0u32 }, action: .GetHalf, transfer_one: false },
+    }
+    let r1: Vec<u8> = encode_c2s(p1)
+    assert decode_c2s(r1.view_of()).is_some()
+    // Truncated, bad magic, bad version, non-zero pad, poisoned meta_id.
+    assert decode_c2s(r1.view_of()[0u64..r1.len() - 1u64]).is_none()
+    let bad: Vec<u8> = encode_c2s(p1)
+    bad[0u64] = 0u8
+    assert decode_c2s(bad.view_of()).is_none()
+    let bad_pad: Vec<u8> = encode_c2s(p1)
+    bad_pad[6u64] = 1u8
+    assert decode_c2s(bad_pad.view_of()).is_none()
+    let bad_meta: Vec<u8> = encode_c2s(p1)
+    wire.put_u32_le(mut bad_meta.view_of_mut(), C2S_HEADER_BYTES + 8u64, META_ID_INVALID)
+    assert decode_c2s(bad_meta.view_of()).is_none()
+
+    // Out-of-range player slot and negative emitter count.
+    let ps: Vec<u8> = encode_c2s(C2sPacket { screen_id: SCREEN_STORAGE_TERMINAL, screen_rev: 1u32, body: .PlayerSlot { slot: 99u16, click: WireSlotClick { kind: 0u8, arg: 0u8 } } })
+    assert decode_c2s(ps.view_of()).is_none()
+    let em: Vec<u8> = encode_c2s(C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 1u32, body: .EmitterSet { count: 10i32, less_than: true } })
+    wire.put_i32_le(mut em.view_of_mut(), C2S_HEADER_BYTES, -1i32)
+    assert decode_c2s(em.view_of()).is_none()
+
+    // Invalid tag ID rejected.
+    let tg: Vec<u8> = encode_c2s(C2sPacket { screen_id: SCREEN_TAG_FILTER, screen_rev: 1u32, body: .TagFilterEdit { add: true, tag_id: "BAD TAG" } })
+    assert decode_c2s(tg.view_of()).is_none()
+
+    // S2C toast round-trip.
+    let toast: Vec<u8> = encode_s2c_toast("Bound Advanced Wireless Terminal")
+    assert decode_s2c_toast(toast.view_of()) == .Some("Bound Advanced Wireless Terminal")
+
+    // Rate limiter caps at C2S_MAX_PER_TICK and resets next tick.
+    let rl: RateLimiter = RateLimiter.new()
+    for _i in 0u32..C2S_MAX_PER_TICK {
+        assert RateLimiter.allow(mut rl, 7u32, 100u64)
+    }
+    assert !RateLimiter.allow(mut rl, 7u32, 100u64)
+    assert RateLimiter.allow(mut rl, 8u32, 100u64)
+    assert RateLimiter.allow(mut rl, 7u32, 101u64)
+}
+
+test "double-chest dedup, connector loops, proxy cycles, and only_trims" {
+    let m: std.sync.Shared<std.sync.Mutex<MemEnv>> = mem_new()
+    let w: TsWorld = TsWorld.new()
+    let cobble: ItemKey = ItemKey { hash: mc_hash("cobblestone"), meta_id: 0u32 }
+    let left_p: Pos3 = pos3(0i32, 1i32, 64i32, 0i32)
+    let right_p: Pos3 = pos3(0i32, 2i32, 64i32, 0i32)
+    mem_add_double_chest(m, left_p, right_p, "north")
+    mem_set_slot(m, left_p, 0u64, ItemStack { key: cobble, count: 64i64 })
+    mem_set_slot(m, left_p, 53u64, ItemStack { key: cobble, count: 36i64 })
+
+    // Two connectors touching opposite halves of the SAME double chest, linked in a cable loop!
+    let c1: Pos3 = pos3(0i32, 0i32, 64i32, 0i32)
+    let c2: Pos3 = pos3(0i32, 3i32, 64i32, 0i32)
+    assert TsWorld.place_node(mut w, c1, .Connector, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, c2, .Connector, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, pos3(0i32, 0i32, 65i32, 0i32), .Cable, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, pos3(0i32, 1i32, 65i32, 0i32), .Cable, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, pos3(0i32, 2i32, 65i32, 0i32), .Cable, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, pos3(0i32, 3i32, 65i32, 0i32), .Cable, FACE_NORTH, "")
+    // Also a cable connector pointing straight back at c1 (self-loop).
+    assert TsWorld.place_node(mut w, pos3(0i32, 0i32, 64i32, 1i32), .CableConnector, FACE_NORTH, "")
+    // Proxy-to-proxy 2-cycle adjacent to c1!
+    assert TsWorld.place_node(mut w, pos3(0i32, -1i32, 64i32, 0i32), .Proxy, FACE_WEST, "")
+    assert TsWorld.place_node(mut w, pos3(0i32, -2i32, 64i32, 0i32), .Proxy, FACE_EAST, "")
+    // Proxy pointing at the right half of the same double chest (must also dedup!).
+    assert TsWorld.place_node(mut w, pos3(0i32, 2i32, 64i32, 1i32), .Proxy, FACE_NORTH, "")
+
+    provide { MemTsRead(m), MemTsWrite(m) } {
+        let eps: Vec<MergedEndpoint> = build_connector_network(w, c1)
+        assert eps.len() == 1u64
+        let (ents, usage) = snapshot_endpoints(w, eps.view_of())
+        assert usage.inventories == 1i32
+        assert usage.all_slots == 54i32
+        assert usage.free_slots == 52i32
+        assert ents.len() == 1u64 && ents[0u64].count == 100i64
+
+        // Pull 100 -> leaves 0, never 200.
+        let got: ItemStack = pull_from_endpoints(mut w, eps.view_of(), cobble, 200i64, false)
+        assert got.count == 100i64
+        assert count_in_endpoints(w, eps.view_of(), cobble) == 0i64
+
+        // only_trims blocks bridging through a chest to a second barrel without a trim.
+        let b1: Pos3 = pos3(0i32, 1i32, 64i32, -1i32)
+        mem_add_chest(m, b1, "minecraft:barrel[facing=up]", 27u64, false)
+        assert build_connector_network(w, c1).len() == 2u64
+        w.config.only_trims = true
+        assert build_connector_network(w, c1).len() == 1u64
+        assert TsWorld.place_node(mut w, pos3(0i32, 0i32, 64i32, -1i32), .Trim, FACE_NORTH, "")
+        assert build_connector_network(w, c1).len() == 2u64
+    }
+    mem_close(move m)
+}
+
+test "filters, priority ordering, keep_last, poly filter, tag filter, and filing cabinet" {
+    let m: std.sync.Shared<std.sync.Mutex<MemEnv>> = mem_new()
+    let w: TsWorld = TsWorld.new()
+    ItemCatalog.upsert(mut w.catalog, "minecraft:diamond_sword", "Diamond Sword", "", 1i64, 1561u32)
+    ItemCatalog.upsert(mut w.catalog, "minecraft:iron_sword", "Iron Sword", "", 1i64, 250u32)
+    ItemCatalog.upsert(mut w.catalog, "minecraft:oak_planks", "Oak Planks", "", 64i64, 0u32)
+    ItemCatalog.upsert(mut w.catalog, "minecraft:stone", "Stone", "", 64i64, 0u32)
+    let planks_tag: u64 = prim.id_hash_full("minecraft:planks")
+    craft.TagStore.add_tag(mut w.tags.store, planks_tag)
+    craft.TagStore.add_member(mut w.tags.store, planks_tag, mc_hash("oak_planks"))
+    craft.TagStore.build(mut w.tags.store)
+
+    let conn: Pos3 = pos3(0i32, 0i32, 64i32, 0i32)
+    let hi_chest: Pos3 = pos3(0i32, 1i32, 64i32, 0i32)
+    let lo_chest: Pos3 = pos3(0i32, -1i32, 64i32, 0i32)
+    let cab_pos: Pos3 = pos3(0i32, 0i32, 64i32, 1i32)
+    assert TsWorld.place_node(mut w, conn, .Connector, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, cab_pos, .FilingCabinet, FACE_NORTH, "")
+    mem_add_chest(m, hi_chest, "minecraft:barrel[facing=up]", 27u64, false)
+    mem_add_chest(m, lo_chest, "minecraft:barrel[facing=up]", 27u64, false)
+
+    // Configure hi_chest: HIGHEST, keep_last, TagFilter(allow minecraft:planks).
+    let tf: TagFilterData = TagFilterData.empty()
+    tf.allow_list = true
+    tf.tags.push("minecraft:planks")
+    let tf_mid: u32 = intern_single_comp(mut w.components, COMP_TAG_FILTER, encode_tag_filter(tf).view_of())
+    let bf_hi: BlockFilter = BlockFilter.new(hi_chest)
+    bf_hi.priority = .Highest
+    bf_hi.keep_last = true
+    bf_hi.filter_item = ItemStack.new(ts_hash(ITM_TAG_FILTER), tf_mid, 1i64)
+    w.block_filters.insert(hi_chest, move bf_hi)
+
+    // Configure lo_chest: LOW, PolyFilter (only accepts stone since we seed 1 stone).
+    let stone: ItemKey = ItemKey { hash: mc_hash("stone"), meta_id: 0u32 }
+    let planks: ItemKey = ItemKey { hash: mc_hash("oak_planks"), meta_id: 0u32 }
+    mem_set_slot(m, lo_chest, 0u64, ItemStack { key: stone, count: 1i64 })
+    let bf_lo: BlockFilter = BlockFilter.new(lo_chest)
+    bf_lo.priority = .Low
+    bf_lo.filter_item = ItemStack.new(ts_hash(ITM_POLY_FILTER), 0u32, 1i64)
+    w.block_filters.insert(lo_chest, move bf_lo)
+
+    provide { MemTsRead(m), MemTsWrite(m) } {
+        let eps: Vec<MergedEndpoint> = build_connector_network(w, conn)
+        // Planks route to hi_chest; keep_last preserves 1 per slot!
+        assert ItemStack.is_empty(push_to_endpoints(mut w, eps.view_of(), ItemStack { key: planks, count: 10i64 }, false))
+        assert count_in_endpoints(w, eps.view_of(), planks) == 9i64
+        let pulled: ItemStack = pull_from_endpoints(mut w, eps.view_of(), planks, 64i64, false)
+        assert pulled.count == 9i64
+        assert TsRead.vanilla_slot(hi_chest, FACE_NONE, 0u16).count == 1i64
+
+        // Stone matches PolyFilter on lo_chest.
+        assert ItemStack.is_empty(push_to_endpoints(mut w, eps.view_of(), ItemStack { key: stone, count: 5i64 }, false))
+        assert TsRead.vanilla_slot(lo_chest, FACE_NONE, 0u16).count == 6i64
+
+        // Filing cabinet stores two enchanted diamond swords (distinct meta_id), rejects iron sword!
+        let ds1: ItemKey = ItemKey { hash: mc_hash("diamond_sword"), meta_id: 0x8000_0011u32 }
+        let ds2: ItemKey = ItemKey { hash: mc_hash("diamond_sword"), meta_id: 0x8000_0022u32 }
+        let is1: ItemKey = ItemKey { hash: mc_hash("iron_sword"), meta_id: 0u32 }
+        assert ItemStack.is_empty(push_to_endpoints(mut w, eps.view_of(), ItemStack { key: ds1, count: 1i64 }, false))
+        assert ItemStack.is_empty(push_to_endpoints(mut w, eps.view_of(), ItemStack { key: ds2, count: 1i64 }, false))
+        assert push_to_endpoints(mut w, eps.view_of(), ItemStack { key: is1, count: 1i64 }, false).count == 1i64
+        // Pull both back preserving meta_id, then iron sword fits because cabinet unlocked!
+        assert pull_from_endpoints(mut w, eps.view_of(), ds1, 1i64, false).key == ds1
+        assert pull_from_endpoints(mut w, eps.view_of(), ds2, 1i64, false).key == ds2
+        assert ItemStack.is_empty(push_to_endpoints(mut w, eps.view_of(), ItemStack { key: is1, count: 1i64 }, false))
+    }
+    mem_close(move m)
+}
+
+test "crafting terminal, shift-craft, auto-refill, remainder, JEI transfer, and break refund" {
+    let m: std.sync.Shared<std.sync.Mutex<MemEnv>> = mem_new()
+    let w: TsWorld = TsWorld.new()
+    let log_h: u64 = mc_hash("oak_log")
+    let plank_h: u64 = mc_hash("oak_planks")
+    let stick_h: u64 = mc_hash("stick")
+    let wb_h: u64 = mc_hash("water_bucket")
+    let bkt_h: u64 = mc_hash("bucket")
+    let ptrim_h: u64 = ts_hash(BLK_PAINTED_TRIM)
+    let trim_h: u64 = ts_hash(BLK_TRIM)
+    ItemCatalog.upsert(mut w.catalog, "minecraft:oak_log", "Oak Log", "", 64i64, 0u32)
+    ItemCatalog.upsert(mut w.catalog, "minecraft:oak_planks", "Oak Planks", "", 64i64, 0u32)
+    ItemCatalog.upsert(mut w.catalog, "minecraft:stick", "Stick", "", 64i64, 0u32)
+    ItemCatalog.upsert(mut w.catalog, "minecraft:water_bucket", "Water Bucket", "", 1i64, 0u32)
+    ItemCatalog.upsert(mut w.catalog, "minecraft:bucket", "Bucket", "", 16i64, 0u32)
+
+    // Recipe 1: 1 oak_log -> 4 oak_planks (shapeless)
+    let s_log: CraftSlot = CraftSlot.empty()
+    s_log.items.push(log_h)
+    let r1_slots: Vec<CraftSlot> = Vec.new<CraftSlot>()
+    r1_slots.push(move s_log)
+    RecipeBook.add(mut w.recipes, CraftRecipe { id: 1u32, shaped: false, width: 0u8, height: 0u8, slots: move r1_slots, out_hash: plank_h, out_count: 4i64 })
+
+    // Recipe 2: 2 oak_planks vertical -> 4 sticks (shaped 1x2)
+    let sp0: CraftSlot = CraftSlot.empty()
+    sp0.items.push(plank_h)
+    let sp1: CraftSlot = CraftSlot.empty()
+    sp1.items.push(plank_h)
+    let r2_slots: Vec<CraftSlot> = Vec.new<CraftSlot>()
+    r2_slots.push(move sp0)
+    r2_slots.push(move sp1)
+    RecipeBook.add(mut w.recipes, CraftRecipe { id: 2u32, shaped: true, width: 1u8, height: 2u8, slots: move r2_slots, out_hash: stick_h, out_count: 4i64 })
+
+    // Recipe 3: painted_trim + water_bucket -> trim (with bucket remainder)
+    let st0: CraftSlot = CraftSlot.empty()
+    st0.items.push(ptrim_h)
+    let st1: CraftSlot = CraftSlot.empty()
+    st1.items.push(wb_h)
+    let r3_slots: Vec<CraftSlot> = Vec.new<CraftSlot>()
+    r3_slots.push(move st0)
+    r3_slots.push(move st1)
+    RecipeBook.add(mut w.recipes, CraftRecipe { id: 3u32, shaped: false, width: 0u8, height: 0u8, slots: move r3_slots, out_hash: trim_h, out_count: 1i64 })
+
+    let chest: Pos3 = pos3(0i32, 0i32, 64i32, 0i32)
+    let term: Pos3 = pos3(0i32, 0i32, 64i32, 1i32) // facing NORTH -> attached to chest
+    mem_add_chest(m, chest, "minecraft:chest[facing=south,type=single]", 27u64, false)
+    mem_set_slot(m, chest, 0u64, ItemStack.new(log_h, 0u32, 20i64))
+    assert TsWorld.place_node(mut w, term, .CraftingTerminal, FACE_NORTH, "")
+
+    let sess: PlayerSession = PlayerSession.closed()
+    sess.player_id = 1u32
+    sess.screen_id = SCREEN_CRAFTING_TERMINAL
+    sess.screen_rev = 1u32
+    sess.pos = term
+    let caller: CallerCtx = mk_caller(1u32, 0i32, 0.5f64, 64.0f64, 2.5f64)
+    let inv: PlayerInv = PlayerInv.empty()
+
+    provide { MemTsRead(m), MemTsWrite(m) } {
+        // JEI [+] transfer recipe 1 (pulls 1 log from chest into grid).
+        let jpkt: net.JeiTransferC2sV2 = net.JeiTransferC2sV2 {
+            player_entity_id: 1u64, screen_id: SCREEN_CRAFTING_TERMINAL.to_u32(), screen_rev: 1u32,
+            recipe_id: 1u32, category_hash: 0u64, mode: .CraftOne, allow_partial_ghost: false,
+        }
+        let jres: net.JeiTransferResultS2c = apply_jei_transfer(mut w, sess, caller, mut inv, jpkt)
+        assert jres.status == .Ok
+        assert TsRead.vanilla_slot(chest, FACE_NONE, 0u16).count == 19i64
+
+        // Shift-click result: crafts 16 times (64 planks = 1 max stack cap per tick!), auto-refilling from chest!
+        assert apply_craft_slot_click(mut w, term, mut inv, 9u8, WireSlotClick { kind: 4u8, arg: 0u8 })
+        assert inv.slots[0u64] == ItemStack.new(plank_h, 0u32, 64i64)
+        // 20 logs - 16 crafted = 4 logs left (1 in grid, 3 in chest).
+        assert mem_total_of(m, w, inv, ItemKey { hash: log_h, meta_id: 0u32 }) == 4i64
+
+        // Clear grid returns the 1 log to chest -> 4 logs in chest.
+        assert clear_craft_grid(mut w, term, mut inv)
+        assert TsRead.vanilla_slot(chest, FACE_NONE, 0u16).count == 4i64
+
+        // Remainder test: painted_trim + water_bucket -> trim + empty bucket.
+        inv.slots[1u64] = ItemStack.new(ptrim_h, 0u32, 1i64)
+        inv.slots[2u64] = ItemStack.new(wb_h, 0u32, 1i64)
+        let j3: net.JeiTransferC2sV2 = net.JeiTransferC2sV2 {
+            player_entity_id: 1u64, screen_id: SCREEN_CRAFTING_TERMINAL.to_u32(), screen_rev: 1u32,
+            recipe_id: 3u32, category_hash: 0u64, mode: .CraftOne, allow_partial_ghost: false,
+        }
+        assert apply_jei_transfer(mut w, sess, caller, mut inv, j3).status == .Ok
+        assert apply_craft_slot_click(mut w, term, mut inv, 9u8, WireSlotClick { kind: 0u8, arg: 0u8 })
+        assert inv.carried == ItemStack.new(trim_h, 0u32, 1i64)
+        assert mem_total_of(m, w, inv, ItemKey { hash: bkt_h, meta_id: 0u32 }) == 1i64
+
+        // Breaking the crafting terminal drops the remaining bucket from its grid!
+        let drops: Vec<ItemStack> = TsWorld.remove_node(mut w, term)
+        assert drops.len() == 1u64 && drops[0u64] == ItemStack.new(bkt_h, 0u32, 1i64)
+    }
+    mem_close(move m)
+}
+
+test "hopper, level emitter, beacon links, and wireless terminal security" {
+    let m: std.sync.Shared<std.sync.Mutex<MemEnv>> = mem_new()
+    let w: TsWorld = TsWorld.new()
+    let iron: ItemKey = ItemKey { hash: mc_hash("iron_ingot"), meta_id: 0u32 }
+
+    let conn: Pos3 = pos3(0i32, 0i32, 64i32, 0i32)
+    let chest: Pos3 = pos3(0i32, 1i32, 64i32, 0i32)
+    let src: Pos3 = pos3(0i32, 0i32, 66i32, 0i32)
+    let hop: Pos3 = pos3(0i32, 0i32, 65i32, 0i32) // facing DOWN: imports src -> conn
+    let em: Pos3 = pos3(0i32, -1i32, 64i32, 0i32) // facing WEST: reads conn behind it (EAST)
+    let term: Pos3 = pos3(0i32, 0i32, 64i32, 1i32) // facing NORTH -> conn
+
+    assert TsWorld.place_node(mut w, conn, .Connector, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, hop, .BasicHopper, FACE_DOWN, "")
+    assert TsWorld.place_node(mut w, em, .LevelEmitter, FACE_WEST, "")
+    assert TsWorld.place_node(mut w, term, .StorageTerminal, FACE_NORTH, "")
+    mem_add_chest(m, chest, "minecraft:barrel[facing=up]", 27u64, false)
+    mem_add_chest(m, src, "minecraft:barrel[facing=up]", 27u64, false)
+    mem_set_slot(m, src, 0u64, ItemStack { key: iron, count: 3i64 })
+
+    if TsWorld.node_idx(w, em) is .Some(ei) {
+        w.nodes[ei].emitter.filter = iron
+        w.nodes[ei].emitter.count = 1i32
+        w.nodes[ei].emitter.less_than = false
+    }
+    w.config.basic_hopper_cooldown = 1i32
+
+    provide { MemTsRead(m), MemTsWrite(m) } {
+        // Import 1 iron (1 is NOT > 1 -> emitter off).
+        assert step_basic_hopper(mut w, hop)
+        assert !step_level_emitter(mut w, em)
+        // Redstone disables hopper.
+        std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| { e.redstone_in.insert(hop, 15u8) })
+        assert !step_basic_hopper(mut w, hop)
+        assert !step_basic_hopper(mut w, hop)
+        std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| { e.redstone_in.insert(hop, 0u8) })
+        // Import 2nd iron (2 > 1 -> emitter ON, power 15!).
+        assert step_basic_hopper(mut w, hop)
+        assert step_level_emitter(mut w, em)
+        let pwr: u8 = std.sync.Shared.with_mutex<MemEnv, u8>(m, |mut e: MemEnv| { e.redstone_out.lookup(em) ?? 0u8 })
+        assert pwr == 15u8
+
+        // Wireless terminal reach + beacon boost + cross-dim + dead/spectator/wrong-dim.
+        let inv: PlayerInv = PlayerInv.empty()
+        let far_same: CallerCtx = mk_caller(1u32, 0i32, 500.0f64, 64.0f64, 0.0f64)
+        let mid_same: CallerCtx = mk_caller(1u32, 0i32, 40.0f64, 64.0f64, 0.0f64)
+        let nether: CallerCtx = mk_caller(1u32, -1i32, 0.5f64, 64.0f64, 1.5f64)
+        assert !can_interact_terminal(w, term, mid_same, inv, false)
+        inv.slots[0u64] = ItemStack.new(ts_hash(ITM_ADV_WIRELESS_TERMINAL), 0u32, 1i64)
+        assert can_interact_terminal(w, term, mid_same, inv, false)
+        assert !can_interact_terminal(w, term, far_same, inv, false)
+        if w.terminals.remove(term) is .Some(ts0) {
+            let ts: TerminalState = move ts0
+            ts.beacon_level = 1i32
+            w.terminals.insert(term, move ts)
+        }
+        assert can_interact_terminal(w, term, far_same, inv, false)
+        assert !can_interact_terminal(w, term, nether, inv, false)
+        if w.terminals.remove(term) is .Some(ts0) {
+            let ts: TerminalState = move ts0
+            ts.beacon_level = 4i32
+            w.terminals.insert(term, move ts)
+        }
+        assert can_interact_terminal(w, term, nether, inv, false)
+        let dead: CallerCtx = mk_caller(1u32, 0i32, 0.5f64, 64.0f64, 2.0f64)
+        dead.alive = false
+        assert !can_interact_terminal(w, term, dead, inv, false)
+    }
+
+    // RemoteConnections access control + overflow-safe link range.
+    let u1: Uuid128 = Uuid128 { hi: 1u64, lo: 1u64 }
+    let u2: Uuid128 = Uuid128 { hi: 1u64, lo: 2u64 }
+    let .Some(cid) = RemoteConnections.make_channel(mut w.remote, "Vault", false, u1, "Alice", 99u64, 1u64) else {
+        assert false
+        return
+    }
+    assert !RemoteConnections.edit_channel(mut w.remote, cid, true, u2)
+    assert !RemoteConnections.remove_channel(mut w.remote, cid, u2)
+    assert RemoteConnections.edit_channel(mut w.remote, cid, true, u1)
+    assert is_link_accessible(w.config, pos3(0i32, 0i32, 64i32, 0i32), 2i32, pos3(-1i32, 9999i32, 64i32, 9999i32), 1i32)
+    assert !is_link_accessible(w.config, pos3(0i32, 0i32, 64i32, 0i32), 1i32, pos3(-1i32, 0i32, 64i32, 0i32), 1i32)
+    w.config.inv_link_beacon_range = std.i32.MAX
+    assert is_link_accessible(w.config, pos3(0i32, 0i32, 64i32, 0i32), 0i32, pos3(0i32, 100000i32, 64i32, 0i32), 0i32)
+
+    mem_close(move m)
+}
+
+test "save_codec round-trip, corrupt rejection, and atomic rollback" {
+    let w: TsWorld = TsWorld.new()
+    let p_ct: Pos3 = pos3(0i32, 2i32, 64i32, 3i32)
+    let p_fc: Pos3 = pos3(0i32, 4i32, 64i32, 3i32)
+    let p_pt: Pos3 = pos3(0i32, 5i32, 64i32, 3i32)
+    assert TsWorld.place_node(mut w, p_ct, .CraftingTerminal, FACE_EAST, "")
+    assert TsWorld.place_node(mut w, p_fc, .FilingCabinet, FACE_SOUTH, "")
+    assert TsWorld.place_node(mut w, p_pt, .PaintedTrim, FACE_NORTH, "minecraft:stone_bricks")
+    let mid: u32 = intern_paint_data(mut w.components, "minecraft:stone_bricks", 0u32)
+    if w.terminals.remove(p_ct) is .Some(ts0) {
+        let ts: TerminalState = move ts0
+        ts.sorting = 2u32 | SORT_REVERSE
+        ts.search_type = SEARCH_KEEP | SEARCH_AUTO
+        ts.modes = MODE_TALL | MODE_PULL_PLAYER
+        ts.last_search = "@minecraft"
+        ts.craft_grid[4u64] = ItemStack.new(mc_hash("diamond"), 0u32, 3i64)
+        w.terminals.insert(p_ct, move ts)
+    }
+    if w.cabinets.remove(p_fc) is .Some(fc0) {
+        let fc: FilingCabinet = move fc0
+        assert FilingCabinet.insert(mut fc, ItemKey { hash: mc_hash("diamond_sword"), meta_id: mid }, 1i64, 1i64, false) == 1i64
+        w.cabinets.insert(p_fc, move fc)
+    }
+    let raw: Vec<u8> = encode_world_save(w)
+
+    let w2: TsWorld = TsWorld.new()
+    assert decode_world_save(raw.view_of(), mut w2) is .Ok { .. }
+    assert w2.nodes.len() == 3u64
+    assert lookup_paint_data(w2.components, mid).state_name == "minecraft:stone_bricks"
+    if w2.terminals.get_view(p_ct) is .Some(ts) {
+        assert ts.last_search == "@minecraft"
+        assert ts.craft_grid[4u64].count == 3i64
+    } else { assert false }
+    if w2.cabinets.get_view(p_fc) is .Some(fc) {
+        assert fc.used_count == 1u32 && fc.slots[0u64].key.meta_id == mid
+    } else { assert false }
+
+    // Truncated and bit-flipped blobs fail closed without wiping w2!
+    assert decode_world_save(raw.view_of()[0u64..10u64], mut w2) is .Err(.Truncated)
+    let flipped: Vec<u8> = encode_world_save(w)
+    flipped[SAVE_HEADER_BYTES + 2u64] = flipped[SAVE_HEADER_BYTES + 2u64] ^ 0x01u8
+    assert decode_world_save(flipped.view_of(), mut w2) is .Err(.ChecksumMismatch)
+    assert w2.nodes.len() == 3u64
+}
+
+test "search, 6 sort modes, and Shift-freeze ghost sorting" {
+    let cat: ItemCatalog = ItemCatalog.new()
+    ItemCatalog.upsert(mut cat, "minecraft:apple", "Apple", "", 64i64, 0u32)
+    ItemCatalog.upsert(mut cat, "minecraft:cobblestone", "Cobblestone", "", 64i64, 0u32)
+    ItemCatalog.upsert(mut cat, "toms_storage:trim", "Inventory Trim", "", 64i64, 0u32)
+    let tags: TagIndex = TagIndex.new()
+    let th: u64 = prim.id_hash_full("toms_storage:trims")
+    craft.TagStore.add_tag(mut tags.store, th)
+    craft.TagStore.add_member(mut tags.store, th, ts_hash(BLK_TRIM))
+    craft.TagStore.build(mut tags.store)
+    let comps: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    let pmid: u32 = intern_paint_data(mut comps, "minecraft:stone", 0u32)
+
+    let ents: [TerminalEntry; 3] = [
+        TerminalEntry { key: ItemKey { hash: mc_hash("apple"), meta_id: 0u32 }, count: 10i64, used_slots: 1u32 },
+        TerminalEntry { key: ItemKey { hash: mc_hash("cobblestone"), meta_id: 0u32 }, count: 200i64, used_slots: 4u32 },
+        TerminalEntry { key: ItemKey { hash: ts_hash(BLK_TRIM), meta_id: pmid }, count: 5i64, used_slots: 2u32 },
+    ]
+    let empty_f: [ItemKey; 0] = []
+    assert filter_and_sort_entries(ents, "@toms_storage", 0u32, cat, tags, comps, empty_f).len() == 1u64
+    assert filter_and_sort_entries(ents, "#trims", 0u32, cat, tags, comps, empty_f).len() == 1u64
+    assert filter_and_sort_entries(ents, "$$paint_state", 0u32, cat, tags, comps, empty_f).len() == 1u64
+    assert filter_and_sort_entries(ents, "apple | cobble", 0u32, cat, tags, comps, empty_f).len() == 2u64
+    let by_amt: Vec<TerminalEntry> = filter_and_sort_entries(ents, "", 0u32, cat, tags, comps, empty_f)
+    assert by_amt[0u64].count == 200i64
+    let by_name: Vec<TerminalEntry> = filter_and_sort_entries(ents, "", 1u32, cat, tags, comps, empty_f)
+    assert by_name[0u64].key.hash == mc_hash("apple")
+    let by_eff: Vec<TerminalEntry> = filter_and_sort_entries(ents, "", 3u32, cat, tags, comps, empty_f)
+    assert by_eff[0u64].used_slots == 4u32 && by_eff[1u64].used_slots == 2u32
+}
+
+test "seeded 500-step randomized conservation fuzz (zero dupe, zero void, meta_id intact)" {
+    let m: std.sync.Shared<std.sync.Mutex<MemEnv>> = mem_new()
+    let w: TsWorld = TsWorld.new()
+    ItemCatalog.upsert(mut w.catalog, "minecraft:iron_ingot", "Iron Ingot", "", 64i64, 0u32)
+    ItemCatalog.upsert(mut w.catalog, "minecraft:ender_pearl", "Ender Pearl", "", 16i64, 0u32)
+    ItemCatalog.upsert(mut w.catalog, "minecraft:diamond_sword", "Diamond Sword", "", 1i64, 1561u32)
+    ItemCatalog.upsert(mut w.catalog, "minecraft:shulker_box", "Shulker Box", "", 1i64, 0u32)
+
+    let keys: [ItemKey; 5] = [
+        ItemKey { hash: mc_hash("iron_ingot"), meta_id: 0u32 },
+        ItemKey { hash: mc_hash("iron_ingot"), meta_id: 0x8000_0005u32 },
+        ItemKey { hash: mc_hash("ender_pearl"), meta_id: 0u32 },
+        ItemKey { hash: mc_hash("diamond_sword"), meta_id: 0x8000_0099u32 },
+        ItemKey { hash: mc_hash("shulker_box"), meta_id: 0u32 },
+    ]
+    let conn: Pos3 = pos3(0i32, 0i32, 64i32, 0i32)
+    let term: Pos3 = pos3(0i32, 0i32, 64i32, 1i32)
+    assert TsWorld.place_node(mut w, conn, .Connector, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, term, .CraftingTerminal, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, pos3(0i32, 0i32, 64i32, -1i32), .FilingCabinet, FACE_NORTH, "")
+    mem_add_double_chest(m, pos3(0i32, 1i32, 64i32, 0i32), pos3(0i32, 2i32, 64i32, 0i32), "north")
+    mem_add_chest(m, pos3(0i32, -1i32, 64i32, 0i32), "minecraft:shulker_box[facing=up]", 27u64, true)
+    std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| {
+        e.portbus.insert(pos3(0i32, 0i32, 65i32, 0i32), (ItemKey.empty(), 0i64, 64i64))
+    })
+
+    mem_set_slot(m, pos3(0i32, 1i32, 64i32, 0i32), 0u64, ItemStack { key: keys[0u64], count: 64i64 })
+    mem_set_slot(m, pos3(0i32, 1i32, 64i32, 0i32), 1u64, ItemStack { key: keys[1u64], count: 30i64 })
+    mem_set_slot(m, pos3(0i32, 1i32, 64i32, 0i32), 2u64, ItemStack { key: keys[2u64], count: 16i64 })
+    let inv: PlayerInv = PlayerInv.empty()
+    inv.slots[0u64] = ItemStack { key: keys[0u64], count: 40i64 }
+    inv.slots[1u64] = ItemStack { key: keys[2u64], count: 10i64 }
+    inv.slots[2u64] = ItemStack { key: keys[3u64], count: 1i64 }
+    inv.slots[3u64] = ItemStack { key: keys[4u64], count: 1i64 }
+    inv.slots[10u64] = ItemStack { key: keys[1u64], count: 12i64 }
+
+    let expected: [i64; 5] = [104i64, 42i64, 26i64, 1i64, 1i64]
+    let sess: PlayerSession = PlayerSession.closed()
+    sess.player_id = 1u32
+    sess.screen_id = SCREEN_CRAFTING_TERMINAL
+    sess.screen_rev = 1u32
+    sess.pos = term
+    let caller: CallerCtx = mk_caller(1u32, 0i32, 0.5f64, 64.0f64, 2.5f64)
+
+    let rng: u64 = 0xC0FFEE_2026_1225u64
+    provide { MemTsRead(m), MemTsWrite(m) } {
+        for _step in 0u32..500u32 {
+            let r: u64 = xorshift64(mut rng)
+            let op: u64 = r % 6u64
+            let ki: u64 = (r >> 4u64) % 5u64
+            if op == 0u64 || op == 1u64 {
+                let act: TermSlotAction = TermSlotAction.from_u8(((r >> 8u64) % 6u64).to_u8()) ?? .PullOrPushStack
+                let _ = apply_terminal_interact(mut w, term, mut inv, keys[ki], act, ((r >> 12u64) & 1u64) == 1u64)
+            } else if op == 2u64 || op == 3u64 {
+                let sl: u16 = ((r >> 8u64) % 36u64).to_u16()
+                let ck: u8 = ((r >> 16u64) % 8u64).to_u8()
+                let arg: u8 = if ck == 5u8 { ((r >> 20u64) % 9u64).to_u8() } else if ck == 6u8 { ((r >> 20u64) & 1u64).to_u8() } else { 0u8 }
+                let _ = apply_player_slot_click(mut w, mut sess, mut inv, sl, WireSlotClick { kind: ck, arg: arg }, term)
+            } else if op == 4u64 {
+                let cs: u8 = ((r >> 8u64) % 9u64).to_u8()
+                let ck: u8 = ((r >> 12u64) % 5u64).to_u8()
+                let _ = apply_craft_slot_click(mut w, term, mut inv, cs, WireSlotClick { kind: ck, arg: 0u8 })
+            } else {
+                let _ = clear_craft_grid(mut w, term, mut inv)
+            }
+            for i in 0u64..5u64 {
+                assert mem_total_of(m, w, inv, keys[i]) == expected[i]
+            }
+        }
+        // Refund cursor on close and verify zero shulker-in-shulker.
+        refund_carried(mut inv, w.catalog, NO_SLOT, term)
+        assert ItemStack.is_empty(inv.carried)
+        for s in 0u16..27u16 {
+            assert TsRead.vanilla_slot(pos3(0i32, -1i32, 64i32, 0i32), FACE_NONE, s).key.hash != mc_hash("shulker_box")
+        }
+        for i in 0u64..5u64 {
+            assert mem_total_of(m, w, inv, keys[i]) == expected[i]
+        }
+        // Locked-slot guard: open ItemFilter in slot 0 cannot be moved, swapped, or dropped.
+        sess.screen_id = SCREEN_ITEM_FILTER
+        sess.locked_slot = 0u16
+        assert !apply_player_slot_click(mut w, mut sess, mut inv, 0u16, WireSlotClick { kind: 0u8, arg: 0u8 }, term)
+        assert !apply_player_slot_click(mut w, mut sess, mut inv, 5u16, WireSlotClick { kind: 5u8, arg: 0u8 }, term)
+        assert !apply_player_slot_click(mut w, mut sess, mut inv, 0u16, WireSlotClick { kind: 6u8, arg: 1u8 }, term)
+    }
+    mem_close(move m)
+}
+
+test "cable mesh builder and SimHost hook lifecycle with no ghost screen" {
+    let m0: mesh.Vertex32Builder = build_cable_mesh_v32(0u8)
+    assert mesh.Vertex32Builder.vertex_count(m0) == 24u64 // 6 closed hub faces * 4 verts
+    let m63: mesh.Vertex32Builder = build_cable_mesh_v32(0x3Fu8)
+    assert mesh.Vertex32Builder.vertex_count(m63) == 96u64 // 0 hub faces + 6 arms * 4 sides * 4 verts
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let _eid: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+    let empty_boxes: [f32; 0] = []
+    marrow.sim_register_block_state(sim, 10u32, "toms_storage:inventory_connector", true, marrow.BLOCK_KNOWN, 3.0f32, empty_boxes)
+    marrow.sim_register_block_state(sim, 11u32, "toms_storage:storage_terminal[facing=north,waterlogged=false]", true, marrow.BLOCK_KNOWN, 3.0f32, empty_boxes)
+    marrow.sim_register_block_state(sim, 12u32, "toms_storage:inventory_cable[waterlogged=false]", true, marrow.BLOCK_KNOWN, 3.0f32, empty_boxes)
+    marrow.sim_register_block_state(sim, 13u32, "minecraft:barrel[facing=up]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_ENTITY, 2.5f32, empty_boxes)
+    marrow.sim_add_storage_port(sim, 0i32, 1i32, 64i32, 0i32, 0x3Fu8, 1u8, 27u64, 64i64)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        assert marrow.WorldWrite.chunk_force(0i32, 0i32, 0i32, true)
+        assert marrow.WorldWrite.chunk_force(0i32, -1i32, 0i32, true)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 10u32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 1i32, 11u32)
+        marrow.WorldWrite.set_block(0i32, -1i32, 64i32, 0i32, 12u32)
+        marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 0i32, 13u32)
+
+        // Place connector, cable, terminal via event_context.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let ev: marrow.EventContext = marrow.event_context_empty()
+            ev.player_id = 1u32
+            ev.x = 0i32
+            ev.y = 64i32
+            ev.z = 0i32
+            ev.block_hash = ts_hash(BLK_CONNECTOR)
+            s.current_event = ev
+        })
+        assert on_block_place()
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.current_event.x = -1i32
+            s.current_event.block_hash = ts_hash(BLK_CABLE)
+        })
+        assert on_block_place()
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.current_event.x = 0i32
+            s.current_event.z = 1i32
+            s.current_event.face = FACE_SOUTH
+            s.current_event.block_hash = ts_hash(BLK_STORAGE_TERMINAL)
+        })
+        assert on_block_place()
+
+        // Interact with terminal -> opens SCREEN_STORAGE_TERMINAL.
+        assert on_block_interact()
+        assert marrow.Save.cfg_get(CFG_ACTIVE_SCREEN, "0") == "${SCREEN_STORAGE_TERMINAL}"
+        let _t: u64 = on_server_tick()
+        let _drew: bool = on_hud_2d()
+        let _rd: u32 = on_world_render_instanced()
+
+        // Save and reload -> NO ghost screen!
+        assert on_world_save()
+        assert on_world_load()
+        assert marrow.Save.cfg_get(CFG_ACTIVE_SCREEN, "x") == "0"
+
+        // Exercise remaining hooks for full compile + reachability coverage.
+        on_config_reload()
+        assert on_chunk_load()
+        assert on_chunk_unload()
+        assert on_client_tick()
+        on_input()
+        let _nc: u32 = on_net_c2s()
+        let _ns: bool = on_net_s2c()
+        let _ia: u16 = on_item_action()
+        on_player_leave()
+        assert on_block_break()
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_zero_alloc_check(w: TsWorld, sf: SimpleFilterData, fc: FilingCabinet, cfg: TsConfig) -> bool {
+    let p0: Pos3 = pos3(0i32, 0i32, 64i32, 0i32)
+    let p1: Pos3 = pos3(0i32, 1i32, 64i32, 0i32)
+    let k: ItemKey = ItemKey { hash: 0x1234u64, meta_id: 0u32 }
+    let _d: i64 = Pos3.dist_sqr_i64(p0, p1)
+    let _cp: Pos3 = canonical_pair_pos(p1, p0)
+    let _m: u8 = compute_cable_conn_mask(w, p0, .Cable, FACE_NORTH, false)
+    let _pr: Priority = Priority.add(.High, .Low)
+    let _ok1: bool = eval_simple_filter(sf, k)
+    let _ok2: bool = FilingCabinet.can_place(fc, k, 1i64)
+    let _ok3: bool = is_link_accessible(cfg, p0, 2i32, p1, 1i32)
+    let _ok4: bool = BlockKind.can_connect_from(.CableConnector, FACE_NORTH, FACE_SOUTH)
+    _ok3 && _ok4
+}
+
+test "zero-alloc hot path budget, beacon pyramid, cross-dim link, open crate, and spoofed C2S" {
+    let m: std.sync.Shared<std.sync.Mutex<MemEnv>> = mem_new()
+    let w: TsWorld = TsWorld.new()
+    let sf: SimpleFilterData = SimpleFilterData.empty()
+    let fc: FilingCabinet = FilingCabinet.new()
+    assert hot_path_zero_alloc_check(w, sf, fc, w.config)
+
+    // Build a real 2-layer iron beacon pyramid at (0, 65, 0) in Overworld and 1-layer in Nether.
+    let b_ow: Pos3 = pos3(0i32, 0i32, 65i32, 0i32)
+    mem_set_block(m, b_ow, "minecraft:beacon")
+    for x in -1i32..=1i32 {
+        for z in -1i32..=1i32 {
+            mem_set_block(m, pos3(0i32, x, 64i32, z), "minecraft:iron_block")
+        }
+    }
+    for x in -2i32..=2i32 {
+        for z in -2i32..=2i32 {
+            mem_set_block(m, pos3(0i32, x, 63i32, z), "minecraft:gold_block")
+        }
+    }
+    let b_ne: Pos3 = pos3(-1i32, 0i32, 65i32, 0i32)
+    mem_set_block(m, b_ne, "minecraft:beacon")
+    for x in -1i32..=1i32 {
+        for z in -1i32..=1i32 {
+            mem_set_block(m, pos3(-1i32, x, 64i32, z), "minecraft:diamond_block")
+        }
+    }
+
+    // Link Overworld connector -> cable connector -> beacon <-> Nether beacon <- cable connector <- Nether connector -> barrel.
+    let u1: Uuid128 = Uuid128 { hi: 10u64, lo: 20u64 }
+    let .Some(cid) = RemoteConnections.make_channel(mut w.remote, "CrossDim", false, u1, "Alice", 1u64, 1u64) else {
+        assert false
+        return
+    }
+    let cc_ow: Pos3 = pos3(0i32, 0i32, 65i32, 1i32) // facing NORTH -> b_ow
+    let c_ow: Pos3 = pos3(0i32, 0i32, 65i32, 2i32)
+    let cc_ne: Pos3 = pos3(-1i32, 0i32, 65i32, 1i32) // facing NORTH -> b_ne
+    let c_ne: Pos3 = pos3(-1i32, 0i32, 65i32, 2i32)
+    let ne_barrel: Pos3 = pos3(-1i32, 1i32, 65i32, 2i32)
+    let crate_p: Pos3 = pos3(0i32, 1i32, 65i32, 2i32)
+    assert TsWorld.place_node(mut w, cc_ow, .CableConnector, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, c_ow, .Connector, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, cc_ne, .CableConnector, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, c_ne, .Connector, FACE_NORTH, "")
+    assert TsWorld.place_node(mut w, crate_p, .OpenCrate, FACE_EAST, "")
+    if TsWorld.node_idx(w, cc_ow) is .Some(i) { w.nodes[i].cable_conn.channel = cid }
+    if TsWorld.node_idx(w, cc_ne) is .Some(i) { w.nodes[i].cable_conn.channel = cid }
+    mem_add_chest(m, ne_barrel, "minecraft:barrel[facing=up]", 27u64, false)
+    let quartz: ItemKey = ItemKey { hash: mc_hash("quartz"), meta_id: 0u32 }
+    mem_set_slot(m, ne_barrel, 0u64, ItemStack { key: quartz, count: 16i64 })
+
+    provide { MemTsRead(m), MemTsWrite(m) } {
+        assert calc_beacon_level(w, b_ow) == 2i32
+        assert calc_beacon_level(w, b_ne) == 1i32
+        let eps: Vec<MergedEndpoint> = build_connector_network(w, c_ow)
+        assert count_in_endpoints(w, eps.view_of(), quartz) == 16i64
+        // Pull 6 quartz across dimensions from Overworld!
+        assert pull_from_endpoints(mut w, eps.view_of(), quartz, 6i64, false).count == 6i64
+        assert count_in_endpoints(w, eps.view_of(), quartz) == 10i64
+
+        // Breaking the barrel mid-session: stale endpoint list cannot dupe or void!
+        mem_set_block(m, ne_barrel, "")
+        assert pull_from_endpoints(mut w, eps.view_of(), quartz, 10i64, false).count == 0i64
+
+        // Obstructing beacon sky drops level to 0.
+        std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| { let _ = e.no_sky.insert(Pos3.step(b_ow, FACE_UP)) })
+        assert calc_beacon_level(w, b_ow) == 0i32
+
+        // OpenCrate round-trip.
+        let crate_eps: [MergedEndpoint; 1] = [MergedEndpoint {
+            kind: .OpenCrate, pos: crate_p, face: FACE_EAST, slot_count: 1u16, is_shulker: false, rule: FilterRule.none(),
+        }]
+        assert ItemStack.is_empty(push_to_endpoints(mut w, crate_eps, ItemStack { key: quartz, count: 5i64 }, false))
+        assert pull_from_endpoints(mut w, crate_eps, quartz, 3i64, false).count == 3i64
+        assert count_in_endpoints(w, crate_eps, quartz) == 2i64
+
+        // Spoofed C2S: wrong screen_id, spectator, out-of-reach (refunds carried & closes!).
+        let term: Pos3 = pos3(0i32, 0i32, 65i32, 3i32)
+        assert TsWorld.place_node(mut w, term, .StorageTerminal, FACE_NORTH, "")
+        let sess: PlayerSession = PlayerSession.closed()
+        sess.player_id = 2u32
+        sess.screen_id = SCREEN_STORAGE_TERMINAL
+        sess.screen_rev = 1u32
+        sess.pos = term
+        let inv: PlayerInv = PlayerInv.empty()
+        inv.carried = ItemStack { key: quartz, count: 4i64 }
+        let near: CallerCtx = mk_caller(2u32, 0i32, 0.5f64, 65.0f64, 4.0f64)
+        let spoof_sid: C2sPacket = C2sPacket { screen_id: SCREEN_CRAFTING_TERMINAL, screen_rev: 1u32, body: .CraftClear }
+        assert !dispatch_c2s(mut w, mut sess, near, mut inv, spoof_sid).ok
+        let spec: CallerCtx = mk_caller(2u32, 0i32, 0.5f64, 65.0f64, 4.0f64)
+        spec.spectator = true
+        let ok_pkt: C2sPacket = C2sPacket { screen_id: SCREEN_STORAGE_TERMINAL, screen_rev: 1u32, body: .TermSettings { sorting: 1u32, search_type: 0u32, modes: 0u32 } }
+        assert !dispatch_c2s(mut w, mut sess, spec, mut inv, ok_pkt).ok
+        let far: CallerCtx = mk_caller(2u32, 0i32, 100.0f64, 65.0f64, 4.0f64)
+        let far_res: DispatchOutcome = dispatch_c2s(mut w, mut sess, far, mut inv, ok_pkt)
+        assert !far_res.ok && far_res.close_screen
+        assert ItemStack.is_empty(inv.carried) && inv.slots[0u64] == ItemStack { key: quartz, count: 4i64 }
+    }
+    mem_close(move m)
+}

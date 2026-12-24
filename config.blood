@@ -1,0 +1,176 @@
+namespace tomsstorage
+
+/// Server and common configuration matching all 15 upstream `Config.java` options.
+pub struct TsConfig {
+    /// Inventory Connector scan radius in blocks (`4..=256`, default `16`).
+    pub inv_connector_scan_range: i32
+    /// When `true`, only trims bridge between inventories (default `false`).
+    pub only_trims: bool
+    /// Maximum number of cables traversed per cable network scan (`16..=65536`, default `2048`).
+    pub inv_connector_cable_range: i32
+    /// Wireless Terminal reach in blocks (`4..=64`, default `16`).
+    pub wireless_range: i32
+    /// Advanced Wireless Terminal base range in blocks (`16..=512`, default `64`).
+    pub adv_wireless_range: i32
+    /// Beacon level required for same-dimension infinite Adv. Wireless Terminal range (`-1..=4`, default `1`).
+    pub wireless_term_beacon_lvl: i32
+    /// Beacon level required for cross-dimension Adv. Wireless Terminal range (`-1..=4`, default `4`).
+    pub wireless_term_beacon_lvl_cross_dim: i32
+    /// Beacon level required for Inventory Link (`-1..=4`, default `0`).
+    pub inv_link_beacon_lvl: i32
+    /// Inventory Link local range in blocks (`0..=2_147_483_647`, default `4096`).
+    pub inv_link_beacon_range: i32
+    /// Beacon level required for unlimited same-dimension Inventory Link (`-1..=4`, default `1`).
+    pub inv_link_beacon_lvl_same_dim: i32
+    /// Beacon level required for cross-dimension Inventory Link (`-1..=4`, default `2`).
+    pub inv_link_beacon_lvl_cross_dim: i32
+    /// Upstream multithreaded scan preference (default `true`; Marrow scans deterministically on tick).
+    pub run_multithreaded: bool
+    /// Basic Inventory Hopper transfer cooldown in ticks (`1..=200`, default `10`).
+    pub basic_hopper_cooldown: i32
+    /// Block IDs (`ns:path`) ignored by the Inventory Connector.
+    pub blocked_blocks: Vec<str>
+    /// Mod namespaces ignored by the Inventory Connector.
+    pub blocked_mods: Vec<str>
+}
+
+/// Returns a `TsConfig` populated with exact upstream default values.
+pub fn TsConfig.default() -> TsConfig {
+    TsConfig {
+        inv_connector_scan_range: 16i32,
+        only_trims: false,
+        inv_connector_cable_range: 2048i32,
+        wireless_range: 16i32,
+        adv_wireless_range: 64i32,
+        wireless_term_beacon_lvl: 1i32,
+        wireless_term_beacon_lvl_cross_dim: 4i32,
+        inv_link_beacon_lvl: 0i32,
+        inv_link_beacon_range: 4096i32,
+        inv_link_beacon_lvl_same_dim: 1i32,
+        inv_link_beacon_lvl_cross_dim: 2i32,
+        run_multithreaded: true,
+        basic_hopper_cooldown: 10i32,
+        blocked_blocks: Vec.new<str>(),
+        blocked_mods: Vec.new<str>(),
+    }
+}
+
+priv fn cfg_clamp_i32(v: i64, lo: i32, hi: i32) -> i32 {
+    if v < lo.to_i64() { lo }
+    else if v > hi.to_i64() { hi }
+    else { v.to_i32() }
+}
+
+priv fn cfg_parse_i32(raw: str, fallback: i32, lo: i32, hi: i32) -> i32 {
+    let t: str = raw.trim()
+    if t.is_empty() { return fallback }
+    let parsed: i64 = std.num.parse_i64(t) ?? fallback.to_i64()
+    cfg_clamp_i32(parsed, lo, hi)
+}
+
+priv fn cfg_parse_bool(raw: str, fallback: bool) -> bool {
+    let t: str = ascii_lower(raw.trim())
+    if t == "true" || t == "1" || t == "yes" || t == "on" { true }
+    else if t == "false" || t == "0" || t == "no" || t == "off" { false }
+    else { fallback }
+}
+
+priv fn cfg_parse_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let t: str = raw.trim()
+    if t.is_empty() { return out }
+    let parts: Vec<str> = t.split(",")
+    for i in 0u64..parts.len() {
+        let item: str = parts[i].trim()
+        if !item.is_empty() && item.len() <= 128u64 && out.len() < 1024u64 {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+/// Applies one configuration key/value pair (without `tomsstorage.` prefix) with range clamping.
+pub fn TsConfig.apply_kv(mut c: TsConfig, key: str, val: str) {
+    if key == "inventoryConnectorRange" {
+        c.inv_connector_scan_range = cfg_parse_i32(val, c.inv_connector_scan_range, 4i32, 256i32)
+    } else if key == "onlyTrimsConnect" {
+        c.only_trims = cfg_parse_bool(val, c.only_trims)
+    } else if key == "invCableConnectorMaxScanSize" {
+        c.inv_connector_cable_range = cfg_parse_i32(val, c.inv_connector_cable_range, 16i32, 65536i32)
+    } else if key == "wirelessReach" {
+        c.wireless_range = cfg_parse_i32(val, c.wireless_range, 4i32, 64i32)
+    } else if key == "advWirelessRange" {
+        c.adv_wireless_range = cfg_parse_i32(val, c.adv_wireless_range, 16i32, 512i32)
+    } else if key == "wirelessTermBeaconLvl" {
+        c.wireless_term_beacon_lvl = cfg_parse_i32(val, c.wireless_term_beacon_lvl, -1i32, 4i32)
+    } else if key == "wirelessTermBeaconLvlDim" {
+        c.wireless_term_beacon_lvl_cross_dim = cfg_parse_i32(val, c.wireless_term_beacon_lvl_cross_dim, -1i32, 4i32)
+    } else if key == "invLinkBeaconLvl" {
+        c.inv_link_beacon_lvl = cfg_parse_i32(val, c.inv_link_beacon_lvl, -1i32, 4i32)
+    } else if key == "invLinkBeaconRange" {
+        c.inv_link_beacon_range = cfg_parse_i32(val, c.inv_link_beacon_range, 0i32, std.i32.MAX)
+    } else if key == "invLinkBeaconLvlSameDim" {
+        c.inv_link_beacon_lvl_same_dim = cfg_parse_i32(val, c.inv_link_beacon_lvl_same_dim, -1i32, 4i32)
+    } else if key == "invLinkBeaconLvlDim" {
+        c.inv_link_beacon_lvl_cross_dim = cfg_parse_i32(val, c.inv_link_beacon_lvl_cross_dim, -1i32, 4i32)
+    } else if key == "runMultithreaded" {
+        c.run_multithreaded = cfg_parse_bool(val, c.run_multithreaded)
+    } else if key == "basicHopperCooldown" {
+        c.basic_hopper_cooldown = cfg_parse_i32(val, c.basic_hopper_cooldown, 1i32, 200i32)
+    } else if key == "blockedBlocks" {
+        c.blocked_blocks = cfg_parse_csv(val)
+    } else if key == "blockedMods" {
+        c.blocked_mods = cfg_parse_csv(val)
+    }
+}
+
+/// Loads all `tomsstorage.*` configuration keys from `marrow.Save`, keeping defaults when absent.
+pub fn TsConfig.load() -> TsConfig needs { marrow.Save } {
+    let c: TsConfig = TsConfig.default()
+    let keys: [str; 15] = [
+        "inventoryConnectorRange",
+        "onlyTrimsConnect",
+        "invCableConnectorMaxScanSize",
+        "wirelessReach",
+        "advWirelessRange",
+        "wirelessTermBeaconLvl",
+        "wirelessTermBeaconLvlDim",
+        "invLinkBeaconLvl",
+        "invLinkBeaconRange",
+        "invLinkBeaconLvlSameDim",
+        "invLinkBeaconLvlDim",
+        "runMultithreaded",
+        "basicHopperCooldown",
+        "blockedBlocks",
+        "blockedMods",
+    ]
+    for i in 0u64..15u64 {
+        let k: str = keys[i]
+        let v: str = marrow.Save.cfg_get("tomsstorage.${k}", "")
+        if !v.is_empty() {
+            TsConfig.apply_kv(mut c, k, v)
+        }
+    }
+    c
+}
+
+/// Returns `true` when `block_id` (`"ns:path"`, without `[props]`) is excluded by `blocked_blocks` or `blocked_mods`.
+pub fn TsConfig.is_block_blocked(c: TsConfig, block_id: str) -> bool {
+    if block_id.is_empty() { return false }
+    for i in 0u64..c.blocked_blocks.len() {
+        if c.blocked_blocks[i] == block_id {
+            return true
+        }
+    }
+    if c.blocked_mods.len() > 0u64 {
+        let raw: [u8] = block_id
+        if content.split_content_id(raw) is .Some((ns, _path)) {
+            for i in 0u64..c.blocked_mods.len() {
+                if c.blocked_mods[i] == ns {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}

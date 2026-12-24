@@ -1,0 +1,1774 @@
+namespace tomsstorage
+
+// Core world model, `RemoteConnections`, `InventoryCableNetwork` BFS,
+// `InventoryConnector` BFS with double-chest / loop / proxy-cycle deduplication,
+// priority-ordered `MergedEndpoint` routing, `BasicInventoryHopper`,
+// `LevelEmitter`, `BeaconLevelCalc`, and the `TsRead` / `TsWrite` storage services.
+
+/// One item entity observed in front of an `OpenCrate`.
+@derive(Copy, Eq)
+pub struct CrateEntityItem {
+    /// Host entity identifier.
+    pub entity_id: ai.EntityId
+    /// Item stack carried by the entity.
+    pub stack: ItemStack
+}
+
+/// Read-only world/container abstraction shared by live `mc264` (`LiveTsRead`)
+/// and deterministic unit/property tests (`MemTsRead`).
+pub service TsRead {
+    /// Returns `true` when the chunk containing `pos` is loaded.
+    fn is_loaded(pos: Pos3) -> bool
+    /// Returns the canonical blockstate string at `pos` (for example `"minecraft:chest[facing=north,type=left]"`),
+    /// or `""` when air/unknown/unloaded.
+    fn block_state_name(pos: Pos3) -> str
+    /// Returns `true` when `pos` has unobstructed sky access (used by `calc_beacon_level` until GAP-08).
+    fn sees_sky(pos: Pos3) -> bool
+    /// Returns the active beacon level (`0..=4`) if the backend exposes it directly, or `-1` to compute from blocks.
+    fn beacon_level_override(pos: Pos3) -> i32
+    /// Returns the redstone signal (`0..=15`) at `pos`.
+    fn redstone_at(pos: Pos3) -> u8
+    /// Reads slot `slot` of a vanilla container at `(pos, face)`.
+    fn vanilla_slot(pos: Pos3, face: u8, slot: u16) -> ItemStack
+    /// Queries a cross-mod `PortBus` item endpoint at `target` entered from `target_face`.
+    fn portbus_at(target: Pos3, target_face: u8) -> marrow.PortView
+    /// Lists live `ItemEntity` stacks inside the 1x1x1 block box at `pos`.
+    fn crate_entities(pos: Pos3) -> Vec<CrateEntityItem>
+    /// Returns `true` when the backend supports `meta_id != 0` in vanilla containers (false on f2ab81b0; GAP-01).
+    fn vanilla_supports_meta() -> bool
+}
+
+/// Mutating world/container abstraction shared by live `mc264` (`LiveTsWrite`)
+/// and deterministic unit/property tests (`MemTsWrite`).
+pub service TsWrite {
+    /// Inserts up to `amount` of `key` into a vanilla container at `(pos, face)`. Returns exact count inserted.
+    fn vanilla_insert(pos: Pos3, face: u8, slot_count: u16, is_shulker: bool, key: ItemKey, amount: i64, max_stack: i64, item_is_shulker: bool, simulate: bool) -> i64
+    /// Extracts up to `max_amount` of `key` from a vanilla container at `(pos, face)`. Returns exact count extracted.
+    fn vanilla_extract(pos: Pos3, face: u8, slot_count: u16, key: ItemKey, max_amount: i64, keep_last: bool, simulate: bool) -> i64
+    /// Inserts up to `amount` of `key` into a `PortBus` endpoint at `(pos, face)`.
+    fn portbus_insert(pos: Pos3, face: u8, key: ItemKey, amount: i64, simulate: bool) -> i64
+    /// Extracts up to `max_amount` of `key` from a `PortBus` endpoint at `(pos, face)`.
+    fn portbus_extract(pos: Pos3, face: u8, key: ItemKey, max_amount: i64, simulate: bool) -> i64
+    /// Spawns an `ItemEntity` in front of an `OpenCrate` at `pos`. Returns exact count spawned.
+    fn crate_spawn(pos: Pos3, key: ItemKey, amount: i64, simulate: bool) -> i64
+    /// Extracts up to `max_amount` of `key` from `ItemEntity` stacks in `pos`. Returns exact count extracted.
+    fn crate_extract(pos: Pos3, key: ItemKey, max_amount: i64, simulate: bool) -> i64
+    /// Drops `stack` as an in-world `ItemEntity` at `pos`.
+    fn drop_at(pos: Pos3, stack: ItemStack)
+    /// Sets emitted redstone power (`0..=15`) for a Marrow block at `pos`.
+    fn set_redstone(pos: Pos3, power: u8)
+    /// Updates a block's world `BlockState` by canonical name (no-op if unresolved).
+    fn set_block_state_name(pos: Pos3, state_name: str)
+}
+
+/// Persistent state for a Storage or Crafting Terminal.
+pub struct TerminalState {
+    /// Packed `SORT_TYPE_MASK | SORT_REVERSE | SORT_NO_GHOST`.
+    pub sorting: u32
+    /// Packed `SEARCH_AUTO | SEARCH_KEEP | SEARCH_SYNC | SEARCH_NO_SMART`.
+    pub search_type: u32
+    /// Packed `MODE_CTRL_MASK | MODE_TALL | MODE_PULL_PLAYER`.
+    pub modes: u32
+    /// Last saved search query (restored when `SEARCH_KEEP` is set).
+    pub last_search: str
+    /// Highest active beacon level within 8 blocks (`-1` when none, `0..=4` when present).
+    pub beacon_level: i32
+    /// 3x3 crafting matrix (only used by `CraftingTerminal`).
+    pub craft_grid: [ItemStack; 9]
+    /// Cached crafting output preview (recomputed whenever `craft_grid` or recipes change).
+    pub craft_result: ItemStack
+    /// Items crafted during the current server tick (caps shift-click craft to `max_stack` per tick).
+    pub crafting_cooldown: i64
+    /// Cached slot stats from the last network snapshot.
+    pub slot_count: i32
+    /// Cached free slot count from the last network snapshot.
+    pub free_count: i32
+    /// Monotonic change counter.
+    pub change_count: u32
+}
+
+/// Creates a default `TerminalState`.
+pub fn TerminalState.new() -> TerminalState {
+    TerminalState {
+        sorting: 0u32,
+        search_type: 0u32,
+        modes: 0u32,
+        last_search: "",
+        beacon_level: -1i32,
+        craft_grid: [ItemStack.empty(); 9],
+        craft_result: ItemStack.empty(),
+        crafting_cooldown: 0i64,
+        slot_count: 0i32,
+        free_count: 0i32,
+        change_count: 0u32,
+    }
+}
+
+/// Persistent state for a `BasicInventoryHopper`.
+@derive(Copy, Eq)
+pub struct HopperState {
+    /// Filter stack (real `IItemFilter` item if `is_filter_item_hash`, else ghost copy of plain item).
+    pub filter: ItemStack
+    /// Remaining cooldown ticks before next transfer attempt.
+    pub cooldown: i32
+    /// True when not disabled by a redstone signal.
+    pub enabled: bool
+    /// Round-robin candidate cursor index.
+    pub cursor: u32
+}
+
+/// Creates a default `HopperState`.
+@budget(max_heap_allocs: 0)
+pub fn HopperState.new() -> HopperState {
+    HopperState { filter: ItemStack.empty(), cooldown: 0i32, enabled: true, cursor: 0u32 }
+}
+
+/// Persistent state for a `LevelEmitter`.
+@derive(Copy, Eq)
+pub struct EmitterState {
+    /// Phantom filter item key (`ItemKey.empty()` when unset).
+    pub filter: ItemKey
+    /// Threshold count (`>= 0`, default `1`).
+    pub count: i32
+    /// When `true`, emit when `stored < count`; when `false`, emit when `stored > count`.
+    pub less_than: bool
+    /// Current emitted `powered` blockstate.
+    pub powered: bool
+}
+
+/// Creates a default `EmitterState`.
+@budget(max_heap_allocs: 0)
+pub fn EmitterState.new() -> EmitterState {
+    EmitterState { filter: ItemKey.empty(), count: 1i32, less_than: false, powered: false }
+}
+
+/// Persistent state for an `InventoryCableConnector` (plain or framed).
+@derive(Copy, Eq)
+pub struct CableConnState {
+    /// Selected `RemoteConnections` channel UUID (`nil` when unlinked).
+    pub channel: Uuid128
+    /// Beacon level of the block faced by this connector (`-1` when not facing a beacon).
+    pub beacon_level: i32
+}
+
+/// Creates a default `CableConnState`.
+@budget(max_heap_allocs: 0)
+pub fn CableConnState.new() -> CableConnState {
+    CableConnState { channel: Uuid128.nil(), beacon_level: -1i32 }
+}
+
+/// One placed `toms_storage` block tracked by `TsWorld`.
+pub struct BlockNode {
+    /// World coordinate.
+    pub pos: Pos3
+    /// Block kind (`0..=14`).
+    pub kind: BlockKind
+    /// Facing direction (`0..=5`, default `FACE_NORTH`).
+    pub facing: u8
+    /// Cached 6-bit cable connection mask (`bit f` set when arm on face `f` connects).
+    pub conn_mask: u8
+    /// Painted mimic blockstate string (for `IPaintable` blocks; `""` when unpainted).
+    pub paint_state: str
+    /// Hopper state (used when `kind == .BasicHopper`).
+    pub hopper: HopperState
+    /// Level Emitter state (used when `kind == .LevelEmitter`).
+    pub emitter: EmitterState
+    /// Cable Connector state (used when `kind.is_cable_connector()`).
+    pub cable_conn: CableConnState
+}
+
+/// Creates a default `BlockNode`.
+pub fn BlockNode.new(pos: Pos3, kind: BlockKind, facing: u8) -> BlockNode {
+    BlockNode {
+        pos: pos,
+        kind: kind,
+        facing: if facing < 6u8 { facing } else { FACE_NORTH },
+        conn_mask: 0u8,
+        paint_state: "",
+        hopper: HopperState.new(),
+        emitter: EmitterState.new(),
+        cable_conn: CableConnState.new(),
+    }
+}
+
+/// One Inventory Link remote channel (matching upstream `RemoteConnections.Channel`).
+pub struct LinkChannel {
+    /// Unique 128-bit channel ID.
+    pub id: Uuid128
+    /// Owner player UUID.
+    pub owner: Uuid128
+    /// Owner display name.
+    pub owner_name: str
+    /// Human-readable channel name (1..=50 UTF-8 bytes).
+    pub display_name: str
+    /// `true` when any player may view and link to this channel.
+    pub is_public: bool
+}
+
+/// Clones a `LinkChannel`.
+pub fn LinkChannel.clone_ch(c: LinkChannel) -> LinkChannel {
+    LinkChannel {
+        id: c.id,
+        owner: c.owner,
+        owner_name: c.owner_name.clone(),
+        display_name: c.display_name.clone(),
+        is_public: c.is_public,
+    }
+}
+
+/// Returns `true` when `player_uuid` may access `c`.
+@budget(max_heap_allocs: 0)
+pub fn LinkChannel.can_access(c: LinkChannel, player_uuid: Uuid128) -> bool {
+    c.is_public || (!Uuid128.is_nil(player_uuid) && c.owner == player_uuid)
+}
+
+/// World-wide registry of Inventory Link channels.
+pub struct RemoteConnections {
+    /// All registered channels.
+    pub channels: Vec<LinkChannel>
+    /// Monotonic sequence counter for unique channel UUID creation.
+    pub next_seq: u64
+}
+
+/// Creates an empty `RemoteConnections`.
+pub fn RemoteConnections.new() -> RemoteConnections {
+    RemoteConnections { channels: Vec.new<LinkChannel>(), next_seq: 1u64 }
+}
+
+/// Finds a channel index by UUID.
+pub fn RemoteConnections.find_idx(rc: RemoteConnections, id: Uuid128) -> Option<u64> {
+    if Uuid128.is_nil(id) { return .None }
+    for i in 0u64..rc.channels.len() {
+        if rc.channels[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Creates a new channel and returns its UUID (or `.None` if `MAX_LINK_CHANNELS` is reached).
+@overflow(wrap)
+pub fn RemoteConnections.make_channel(
+    mut rc: RemoteConnections,
+    name: str,
+    is_public: bool,
+    owner: Uuid128,
+    owner_name: str,
+    seed: u64,
+    tick: u64,
+) -> Option<Uuid128> {
+    if rc.channels.len() >= MAX_LINK_CHANNELS { return .None }
+    let seq: u64 = rc.next_seq
+    rc.next_seq = seq + 1u64
+    let hi: u64 = (seed ^ (tick * 0x9E37_79B9_7F4A_7C15u64) ^ (seq * 0xBF58_476D_1CE4_E5B9u64)) | 0x4000u64
+    let lo: u64 = (owner.lo ^ (seq * 0x94D0_49BB_1331_11EBu64) ^ 0x5453_4C4E_4B30_3031u64)
+    let id: Uuid128 = Uuid128 { hi: if hi == 0u64 { seq } else { hi }, lo: if lo == 0u64 { 1u64 } else { lo } }
+    let trimmed: str = name.trim()
+    let dname: str = if trimmed.is_empty() || trimmed.len() > MAX_CHANNEL_NAME_BYTES {
+        "Channel ${seq}"
+    } else {
+        trimmed
+    }
+    rc.channels.push(LinkChannel {
+        id: id,
+        owner: owner,
+        owner_name: truncate_utf8(owner_name, 64u64),
+        display_name: move dname,
+        is_public: is_public,
+    })
+    .Some(id)
+}
+
+/// Edits visibility of `id` if `caller` is its owner.
+pub fn RemoteConnections.edit_channel(mut rc: RemoteConnections, id: Uuid128, is_public: bool, caller: Uuid128) -> bool {
+    let .Some(idx) = RemoteConnections.find_idx(rc, id) else { return false }
+    if Uuid128.is_nil(caller) || rc.channels[idx].owner != caller { return false }
+    rc.channels[idx].is_public = is_public
+    true
+}
+
+/// Removes `id` if `caller` is its owner.
+pub fn RemoteConnections.remove_channel(mut rc: RemoteConnections, id: Uuid128, caller: Uuid128) -> bool {
+    let .Some(idx) = RemoteConnections.find_idx(rc, id) else { return false }
+    if Uuid128.is_nil(caller) || rc.channels[idx].owner != caller { return false }
+    let last: u64 = rc.channels.len() - 1u64
+    if idx != last {
+        let moved: LinkChannel = LinkChannel.clone_ch(rc.channels[last])
+        rc.channels[idx] = move moved
+    }
+    let _ = rc.channels.pop() ?? LinkChannel {
+        id: Uuid128.nil(), owner: Uuid128.nil(), owner_name: "", display_name: "", is_public: false
+    }
+    true
+}
+
+/// Checks whether two beacon-linked `InventoryCableConnector`s can link, matching upstream
+/// `InventoryCableConnectorBlockEntity.isAccessibleFrom` with overflow-safe `i64` distance.
+@budget(max_heap_allocs: 0)
+pub fn is_link_accessible(cfg: TsConfig, pos_a: Pos3, lvl_a: i32, pos_b: Pos3, lvl_b: i32) -> bool {
+    if lvl_a < 0i32 || lvl_b < 0i32 { return false }
+    let c_local: i32 = cfg.inv_link_beacon_lvl
+    if c_local == -1i32 { return false }
+    let lvl_max: i32 = if lvl_a > lvl_b { lvl_a } else { lvl_b }
+    let lvl_min: i32 = if lvl_a < lvl_b { lvl_a } else { lvl_b }
+    if lvl_max < c_local { return false }
+    let c_cd: i32 = cfg.inv_link_beacon_lvl_cross_dim
+    if c_cd != -1i32 && lvl_max >= c_cd && (lvl_min > 0i32 || c_cd == 0i32) {
+        return true
+    }
+    if pos_a.dim != pos_b.dim { return false }
+    let c_sd: i32 = cfg.inv_link_beacon_lvl_same_dim
+    if c_sd != -1i32 && lvl_max >= c_sd && (lvl_min > 0i32 || c_sd == 0i32) {
+        return true
+    }
+    let r: i64 = cfg.inv_link_beacon_range.to_i64()
+    if r <= 0i64 { return false }
+    let r_sq: i64 = if r > 3_000_000_000i64 { std.i64.MAX } else { r * r }
+    Pos3.dist_sqr_i64(pos_a, pos_b) < r_sq
+}
+
+/// Backing kind of one deduplicated storage endpoint.
+@derive(Copy, Eq, Hash)
+pub enum EndpointKind {
+    /// Vanilla `Container` / `WorldlyContainer` (double chests canonicalized to smaller `Pos3`).
+    Vanilla
+    /// `toms_storage:filing_cabinet` (512 unstackable slots of 1 item type).
+    FilingCabinet
+    /// `toms_storage:open_crate` (1x1x1 block space in front of the crate).
+    OpenCrate
+    /// External Marrow mod `PortBus` item endpoint.
+    PortBus
+}
+
+/// One resolved, root-deduplicated, filter-wrapped storage endpoint in a merged network.
+@derive(Copy, Eq)
+pub struct MergedEndpoint {
+    /// Backing storage kind.
+    pub kind: EndpointKind
+    /// Canonical root block position (used for deduplication; for `OpenCrate`, the crate's own pos).
+    pub pos: Pos3
+    /// Accessed face (`0..=5`, or `FACE_NONE` for unsided).
+    pub face: u8
+    /// Slot count (for `Vanilla`, `54` on double chest, etc.; `512` for `FilingCabinet`).
+    pub slot_count: u16
+    /// True when `kind == .Vanilla` and the container is a shulker box.
+    pub is_shulker: bool
+    /// Combined filter/priority/`keep_last` rule.
+    pub rule: FilterRule
+}
+
+/// Aggregated item entry displayed in a Storage or Crafting Terminal.
+@derive(Copy, Eq)
+pub struct TerminalEntry {
+    /// Exact `(hash, meta_id)` identity.
+    pub key: ItemKey
+    /// Total accessible quantity across the network (after `keep_last`).
+    pub count: i64
+    /// Number of occupied slots contributing to this entry (used by `SortType.SpaceEfficiency`).
+    pub used_slots: u32
+}
+
+/// Slot-usage summary reported by `InventoryConnector` and terminal stats tooltip.
+@derive(Copy, Eq)
+pub struct UsageInfo {
+    /// Number of deduplicated connected inventories.
+    pub inventories: i32
+    /// Total slots across connected inventories.
+    pub all_slots: i32
+    /// Free slots across connected inventories.
+    pub free_slots: i32
+}
+
+/// Authoritative server/shared world state for `tomsstorage`.
+pub struct TsWorld {
+    /// Dense list of all placed `toms_storage` blocks.
+    pub nodes: Vec<BlockNode>
+    /// `Pos3 -> index in nodes`.
+    pub node_by_pos: Map<Pos3, u32>
+    /// Per-terminal state keyed by terminal `Pos3`.
+    pub terminals: Map<Pos3, TerminalState>
+    /// Per-Filing-Cabinet 512-slot storage keyed by cabinet `Pos3`.
+    pub cabinets: Map<Pos3, FilingCabinet>
+    /// Per-block `BlockFilter` configurations keyed by `main_pos`.
+    pub block_filters: Map<Pos3, BlockFilter>
+    /// Cached `InventoryInterface -> owning InventoryConnector` links from touching scans.
+    pub iface_owner: Map<Pos3, Pos3>
+    /// Cached `InventoryConnector -> touching InventoryInterface` positions.
+    pub conn_ifaces: Map<Pos3, Vec<Pos3>>
+    /// World-wide Inventory Link channels.
+    pub remote: RemoteConnections
+    /// Blood-range `MCP1` component intern table.
+    pub components: component.ComponentInternTable
+    /// Active mod configuration.
+    pub config: TsConfig
+    /// Item metadata catalog (`VCAT` + mod defaults).
+    pub catalog: ItemCatalog
+    /// Tag membership index (`MTAG`).
+    pub tags: TagIndex
+    /// Crafting recipe book (`MRC2`).
+    pub recipes: RecipeBook
+    /// Monotonic topology revision bumped on place/break/filter/link changes.
+    pub topology_rev: u64
+    /// True when persistent state has changed since the last `on_world_save`.
+    pub dirty: bool
+}
+
+/// Creates a fresh empty `TsWorld`.
+pub fn TsWorld.new() -> TsWorld {
+    TsWorld {
+        nodes: Vec.new<BlockNode>(),
+        node_by_pos: Map.new<Pos3, u32>(),
+        terminals: Map.new<Pos3, TerminalState>(),
+        cabinets: Map.new<Pos3, FilingCabinet>(),
+        block_filters: Map.new<Pos3, BlockFilter>(),
+        iface_owner: Map.new<Pos3, Pos3>(),
+        conn_ifaces: Map.new<Pos3, Vec<Pos3>>(),
+        remote: RemoteConnections.new(),
+        components: component.ComponentInternTable.new_blood_range(),
+        config: TsConfig.default(),
+        catalog: ItemCatalog.new(),
+        tags: TagIndex.new(),
+        recipes: RecipeBook.new(),
+        topology_rev: 1u64,
+        dirty: false,
+    }
+}
+
+/// Clears all world-scoped persistent data while preserving `config`, `catalog`, `tags`, and `recipes`.
+pub fn TsWorld.clear_world_data(mut w: TsWorld) {
+    w.nodes.clear()
+    w.node_by_pos = Map.new<Pos3, u32>()
+    w.terminals = Map.new<Pos3, TerminalState>()
+    w.cabinets = Map.new<Pos3, FilingCabinet>()
+    w.block_filters = Map.new<Pos3, BlockFilter>()
+    w.iface_owner = Map.new<Pos3, Pos3>()
+    w.conn_ifaces = Map.new<Pos3, Vec<Pos3>>()
+    w.remote = RemoteConnections.new()
+    w.components = component.ComponentInternTable.new_blood_range()
+    w.topology_rev += 1u64
+    w.dirty = false
+}
+
+/// Returns the node index at `pos`, if any.
+pub fn TsWorld.node_idx(w: TsWorld, pos: Pos3) -> Option<u64> {
+    match w.node_by_pos.lookup(pos) {
+        .Some(i) => .Some(i.to_u64()),
+        .None => .None,
+    }
+}
+
+/// Returns the `BlockKind` at `pos`, if a `toms_storage` block is tracked there.
+pub fn TsWorld.kind_at(w: TsWorld, pos: Pos3) -> Option<BlockKind> {
+    match w.node_by_pos.lookup(pos) {
+        .Some(i) => .Some(w.nodes[i.to_u64()].kind),
+        .None => .None,
+    }
+}
+
+/// Returns `(kind, facing)` at `pos`, if tracked.
+pub fn TsWorld.kind_facing_at(w: TsWorld, pos: Pos3) -> Option<(BlockKind, u8)> {
+    match w.node_by_pos.lookup(pos) {
+        .Some(i) => {
+            let iu: u64 = i.to_u64()
+            .Some((w.nodes[iu].kind, w.nodes[iu].facing))
+        },
+        .None => .None,
+    }
+}
+
+/// Computes the 6-bit cable connection mask for a node at `pos` using tracked neighbors
+/// (and `faced_non_air` for cable connectors).
+@budget(max_heap_allocs: 0)
+pub fn compute_cable_conn_mask(w: TsWorld, pos: Pos3, kind: BlockKind, facing: u8, faced_non_air: bool) -> u8 {
+    if !BlockKind.renders_cable_mesh(kind) { return 0u8 }
+    let mask: u8 = 0u8
+    let is_cc: bool = BlockKind.is_cable_connector(kind)
+    for f in 0u8..6u8 {
+        if is_cc && f == facing {
+            if faced_non_air {
+                mask = mask | (1u8 << f)
+            }
+            continue
+        }
+        let nb: Pos3 = Pos3.step(pos, f)
+        if w.node_by_pos.lookup(nb) is .Some(ni) {
+            let nu: u64 = ni.to_u64()
+            let nk: BlockKind = w.nodes[nu].kind
+            let nf: u8 = w.nodes[nu].facing
+            if BlockKind.can_connect_from(nk, nf, face_opposite(f)) {
+                mask = mask | (1u8 << f)
+            }
+        }
+    }
+    mask
+}
+
+/// Refreshes `conn_mask` for `pos` and its 6 orthogonal neighbors.
+pub fn TsWorld.refresh_conn_masks_around(mut w: TsWorld, pos: Pos3) {
+    if w.node_by_pos.lookup(pos) is .Some(i) {
+        let iu: u64 = i.to_u64()
+        let k: BlockKind = w.nodes[iu].kind
+        let f: u8 = w.nodes[iu].facing
+        let is_cc: bool = BlockKind.is_cable_connector(k)
+        w.nodes[iu].conn_mask = compute_cable_conn_mask(w, pos, k, f, is_cc)
+    }
+    for d in 0u8..6u8 {
+        let nb: Pos3 = Pos3.step(pos, d)
+        if w.node_by_pos.lookup(nb) is .Some(ni) {
+            let nu: u64 = ni.to_u64()
+            let nk: BlockKind = w.nodes[nu].kind
+            let nf: u8 = w.nodes[nu].facing
+            let is_cc: bool = BlockKind.is_cable_connector(nk)
+            w.nodes[nu].conn_mask = compute_cable_conn_mask(w, nb, nk, nf, is_cc)
+        }
+    }
+}
+
+/// Places or replaces a `toms_storage` block node at `pos`. Returns `false` if at `MAX_WORLD_NODES`.
+pub fn TsWorld.place_node(mut w: TsWorld, pos: Pos3, kind: BlockKind, facing: u8, paint_state: str) -> bool {
+    if w.node_by_pos.contains(pos) {
+        let _old: Vec<ItemStack> = TsWorld.remove_node(mut w, pos)
+    }
+    if w.nodes.len() >= MAX_WORLD_NODES { return false }
+    let idx: u32 = w.nodes.len().to_u32()
+    let node: BlockNode = BlockNode.new(pos, kind, facing)
+    if BlockKind.is_paintable(kind) && !paint_state.is_empty() {
+        node.paint_state = paint_state.clone()
+    }
+    w.nodes.push(move node)
+    w.node_by_pos.insert(pos, idx)
+    if BlockKind.is_terminal(kind) {
+        w.terminals.insert(pos, TerminalState.new())
+    } else if kind == .FilingCabinet {
+        w.cabinets.insert(pos, FilingCabinet.new())
+    }
+    TsWorld.refresh_conn_masks_around(mut w, pos)
+    w.topology_rev += 1u64
+    w.dirty = true
+    true
+}
+
+/// Removes the tracked node at `pos` and returns all stored items that must be dropped
+/// (Crafting Terminal 3x3 matrix, Filing Cabinet 512 slots, Basic Hopper real `IItemFilter`,
+/// and any `BlockFilter` `filter_item` anchored at `pos`).
+pub fn TsWorld.remove_node(mut w: TsWorld, pos: Pos3) -> Vec<ItemStack> {
+    let drops: Vec<ItemStack> = Vec.new<ItemStack>()
+    if w.block_filters.remove(pos) is .Some(bf) {
+        if !ItemStack.is_empty(bf.filter_item) {
+            drops.push(bf.filter_item)
+        }
+        w.dirty = true
+    }
+    let .Some(idx_u32) = w.node_by_pos.remove(pos) else {
+        return drops
+    }
+    let idx: u64 = idx_u32.to_u64()
+    let kind: BlockKind = w.nodes[idx].kind
+    if kind == .BasicHopper {
+        let hf: ItemStack = w.nodes[idx].hopper.filter
+        if !ItemStack.is_empty(hf) && is_filter_item_hash(hf.key.hash) {
+            drops.push(hf)
+        }
+    }
+    if w.terminals.remove(pos) is .Some(ts) {
+        if kind == .CraftingTerminal {
+            for i in 0u64..9u64 {
+                if !ItemStack.is_empty(ts.craft_grid[i]) {
+                    drops.push(ts.craft_grid[i])
+                }
+            }
+        }
+    }
+    if w.cabinets.remove(pos) is .Some(fc) {
+        for i in 0u64..fc.slots.len() {
+            if !ItemStack.is_empty(fc.slots[i]) {
+                drops.push(fc.slots[i])
+            }
+        }
+    }
+    let _ = w.iface_owner.remove(pos)
+    let _ = w.conn_ifaces.remove(pos)
+    let last: u64 = w.nodes.len() - 1u64
+    if idx != last {
+        let tail: BlockNode = w.nodes.pop() ?? BlockNode.new(pos, kind, FACE_NORTH)
+        let tail_pos: Pos3 = tail.pos
+        w.nodes[idx] = move tail
+        w.node_by_pos.insert(tail_pos, idx.to_u32())
+    } else {
+        let _ = w.nodes.pop() ?? BlockNode.new(pos, kind, FACE_NORTH)
+    }
+    TsWorld.refresh_conn_masks_around(mut w, pos)
+    w.topology_rev += 1u64
+    w.dirty = true
+    drops
+}
+
+/// Finds the `main_pos` of a `BlockFilter` whose `connected` set includes `pos`
+/// (searching within 8 blocks of `pos`, matching upstream `BlockFilter.findBlockFilterAt`).
+pub fn TsWorld.find_filter_owner(w: TsWorld, pos: Pos3) -> Option<Pos3> {
+    if w.block_filters.contains(pos) { return .Some(pos) }
+    let keys: [Pos3] = w.block_filters.keys_view()
+    for i in 0u64..keys.len() {
+        let kp: Pos3 = keys[i]
+        if kp.dim != pos.dim { continue }
+        let dx: i32 = kp.x - pos.x
+        let dy: i32 = kp.y - pos.y
+        let dz: i32 = kp.z - pos.z
+        if dx >= -8i32 && dx <= 8i32 && dy >= -8i32 && dy <= 8i32 && dz >= -8i32 && dz <= 8i32 {
+            if w.block_filters.get_view(kp) is .Some(bf) {
+                if BlockFilter.contains_pos(bf, pos) {
+                    return .Some(kp)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Removes a `BlockFilter` at `pos` and returns its stored `filter_item` (if any) for dropping.
+pub fn TsWorld.remove_block_filter(mut w: TsWorld, pos: Pos3) -> ItemStack {
+    match w.block_filters.remove(pos) {
+        .Some(bf) => {
+            w.topology_rev += 1u64
+            w.dirty = true
+            bf.filter_item
+        },
+        .None => ItemStack.empty(),
+    }
+}
+
+/// Computes the beacon level (`0..=4`) at `pos` (assuming `pos` is `minecraft:beacon`),
+/// or `-1` if `pos` is not a beacon.
+///
+/// Note (GAP-08): uses `TsRead.beacon_level_override` when provided; otherwise checks
+/// `sees_sky(pos.up)` and 1..4 pyramid layers of `#minecraft:beacon_base_blocks`.
+pub fn calc_beacon_level(w: TsWorld, pos: Pos3) -> i32 needs { TsRead } {
+    if !TsRead.is_loaded(pos) { return -1i32 }
+    let sn: str = TsRead.block_state_name(pos)
+    if parse_block_state_id(sn) != "minecraft:beacon" {
+        return -1i32
+    }
+    let ov: i32 = TsRead.beacon_level_override(pos)
+    if ov >= 0i32 {
+        return if ov > 4i32 { 4i32 } else { ov }
+    }
+    let above: Pos3 = Pos3.step(pos, FACE_UP)
+    if !TsRead.sees_sky(above) {
+        return 0i32
+    }
+    let lvl: i32 = 0i32
+    for j in 1i32..=4i32 {
+        let y: i32 = pos.y - j
+        if y < -64i32 { break }
+        let ok: bool = true
+        let x: i32 = pos.x - j
+        while x <= pos.x + j && ok {
+            let z: i32 = pos.z - j
+            while z <= pos.z + j && ok {
+                let bp: Pos3 = pos3(pos.dim, x, y, z)
+                let bsn: str = TsRead.block_state_name(bp)
+                if !is_beacon_base_id(parse_block_state_id(bsn), w.tags) {
+                    ok = false
+                }
+                z += 1i32
+            }
+            x += 1i32
+        }
+        if !ok { break }
+        lvl = j
+    }
+    lvl
+}
+
+/// Scans the 8-block Chebyshev cube around `pos` for the highest beacon level (`-1` if none).
+pub fn scan_nearby_beacon_level(w: TsWorld, pos: Pos3) -> i32 needs { TsRead } {
+    let best: i32 = -1i32
+    let dy: i32 = -8i32
+    while dy <= 8i32 {
+        let dx: i32 = -8i32
+        while dx <= 8i32 {
+            let dz: i32 = -8i32
+            while dz <= 8i32 {
+                let p: Pos3 = pos3(pos.dim, pos.x + dx, pos.y + dy, pos.z + dz)
+                if TsRead.is_loaded(p) {
+                    let sn: str = TsRead.block_state_name(p)
+                    if parse_block_state_id(sn) == "minecraft:beacon" {
+                        let lvl: i32 = calc_beacon_level(w, p)
+                        if lvl > best {
+                            best = lvl
+                            if best == 4i32 { return 4i32 }
+                        }
+                    }
+                }
+                dz += 1i32
+            }
+            dx += 1i32
+        }
+        dy += 1i32
+    }
+    best
+}
+
+/// Canonicalizes a vanilla chest position to the smaller half of a verified double chest.
+/// Returns `(canonical_pos, partner_opt, slot_count)`.
+pub fn canonicalize_vanilla_chest(pos: Pos3, state_name: str) -> (Pos3, Option<Pos3>, u16) needs { TsRead } {
+    if double_chest_partner_pos(pos, state_name) is .Some(partner) {
+        if TsRead.is_loaded(partner) {
+            let psn: str = TsRead.block_state_name(partner)
+            if is_matching_double_chest_pair(state_name, psn) {
+                return (canonical_pair_pos(pos, partner), .Some(partner), 54u16)
+            }
+        }
+        // Partner chunk unloaded or mismatched: treat as 27-slot single half (matches Mc264Adapter).
+        return (pos, .None, 27u16)
+    }
+    (pos, .None, 27u16)
+}
+
+/// Resolves a single target `(pos, face)` through up to `MAX_PROXY_DEPTH` `InventoryProxy` blocks,
+/// rejecting cycles cleanly. Returns `.None` on cycle, air, non-inventory, or connector/interface
+/// (connectors and interfaces are handled separately by `resolve_access_endpoints`).
+pub fn resolve_leaf_endpoint(w: TsWorld, start_pos: Pos3, start_face: u8) -> Option<MergedEndpoint> needs { TsRead } {
+    let cur: Pos3 = start_pos
+    let face: u8 = start_face
+    let visited: [Pos3; 16] = [pos3(0i32, 0i32, 0i32, 0i32); 16]
+    let vlen: u64 = 0u64
+    let depth: u32 = 0u32
+    while depth <= MAX_PROXY_DEPTH {
+        if !TsRead.is_loaded(cur) { return .None }
+        if TsWorld.kind_facing_at(w, cur) is .Some((k, kf)) {
+            if k == .Proxy {
+                for i in 0u64..vlen {
+                    if visited[i] == cur { return .None }
+                }
+                if vlen >= 16u64 { return .None }
+                visited[vlen] = cur
+                vlen += 1u64
+                cur = Pos3.step(cur, kf)
+                face = face_opposite(kf)
+                depth += 1u32
+                continue
+            }
+            if k == .FilingCabinet {
+                return .Some(MergedEndpoint {
+                    kind: .FilingCabinet,
+                    pos: cur,
+                    face: FACE_NONE,
+                    slot_count: FILING_CABINET_SLOTS.to_u16(),
+                    is_shulker: false,
+                    rule: FilterRule.none(),
+                })
+            }
+            if k == .OpenCrate {
+                return .Some(MergedEndpoint {
+                    kind: .OpenCrate,
+                    pos: cur,
+                    face: kf,
+                    slot_count: 1u16,
+                    is_shulker: false,
+                    rule: FilterRule.none(),
+                })
+            }
+            // Connectors, interfaces, terminals, cables, trims, hoppers, emitters are not leaf containers.
+            return .None
+        }
+        // Check external cross-mod PortBus endpoint first.
+        let pv: marrow.PortView = TsRead.portbus_at(cur, face)
+        if pv.present {
+            return .Some(MergedEndpoint {
+                kind: .PortBus,
+                pos: cur,
+                face: pv.face,
+                slot_count: 1u16,
+                is_shulker: false,
+                rule: FilterRule.none(),
+            })
+        }
+        // Check vanilla container.
+        let sn: str = TsRead.block_state_name(cur)
+        if sn.is_empty() { return .None }
+        let info: VanillaContainerInfo = vanilla_container_info(sn, face)
+        if !info.is_container { return .None }
+        if info.is_chest {
+            let (canon, _partner, sc) = canonicalize_vanilla_chest(cur, sn)
+            return .Some(MergedEndpoint {
+                kind: .Vanilla,
+                pos: canon,
+                face: FACE_NONE,
+                slot_count: sc,
+                is_shulker: false,
+                rule: FilterRule.none(),
+            })
+        }
+        let eff_face: u8 = if info.sided { if face < 6u8 { face } else { FACE_DOWN } } else { FACE_NONE }
+        return .Some(MergedEndpoint {
+            kind: .Vanilla,
+            pos: cur,
+            face: eff_face,
+            slot_count: info.slot_count,
+            is_shulker: info.is_shulker,
+            rule: FilterRule.none(),
+        })
+    }
+    .None
+}
+
+/// BFS over the `InventoryCableNetwork` starting at `from`, returning all reachable functional
+/// cable-member node positions (bounded by `config.inv_connector_cable_range`).
+pub fn scan_cable_network(w: TsWorld, from: Pos3) -> Vec<Pos3> needs { TsRead } {
+    let attached: Vec<Pos3> = Vec.new<Pos3>()
+    let max_cables: u64 = if w.config.inv_connector_cable_range < 16i32 {
+        16u64
+    } else {
+        w.config.inv_connector_cable_range.to_u64()
+    }
+    let visited: Set<Pos3> = Set.new<Pos3>()
+    let q_pos: Vec<Pos3> = Vec.new<Pos3>()
+    let q_from: Vec<u8> = Vec.new<u8>()
+    q_pos.push(from)
+    q_from.push(FACE_NONE)
+    let head: u64 = 0u64
+    let cable_count: u64 = 0u64
+    while head < q_pos.len() {
+        let p: Pos3 = q_pos[head]
+        let ff: u8 = q_from[head]
+        head += 1u64
+        if visited.contains(p) { continue }
+        if !TsRead.is_loaded(p) { continue }
+        let .Some((k, kf)) = TsWorld.kind_facing_at(w, p) else { continue }
+        if !BlockKind.is_cable_member(k) { continue }
+        if ff != FACE_NONE && !BlockKind.can_connect_from(k, kf, ff) { continue }
+        let _ = visited.insert(p)
+        if BlockKind.is_pure_cable(k) {
+            cable_count += 1u64
+            if cable_count > max_cables { continue }
+        } else {
+            attached.push(p)
+        }
+        // `nextScan` matching each upstream block.
+        match k {
+            .Cable | .CableFramed | .Interface => {
+                for d in 0u8..6u8 {
+                    let nb: Pos3 = Pos3.step(p, d)
+                    if !visited.contains(nb) {
+                        q_pos.push(nb)
+                        q_from.push(face_opposite(d))
+                    }
+                }
+            },
+            .Connector => {
+                for d in 0u8..6u8 {
+                    let nb: Pos3 = Pos3.step(p, d)
+                    if !visited.contains(nb) {
+                        q_pos.push(nb)
+                        q_from.push(face_opposite(d))
+                    }
+                }
+                if w.conn_ifaces.get_view(p) is .Some(ifs) {
+                    for ii in 0u64..ifs.len() {
+                        if !visited.contains(ifs[ii]) {
+                            q_pos.push(ifs[ii])
+                            q_from.push(FACE_DOWN)
+                        }
+                    }
+                }
+            },
+            .CableConnector | .CableConnectorFramed => {
+                for d in 0u8..6u8 {
+                    if d == kf { continue }
+                    let nb: Pos3 = Pos3.step(p, d)
+                    if !visited.contains(nb) {
+                        q_pos.push(nb)
+                        q_from.push(face_opposite(d))
+                    }
+                }
+            },
+            .StorageTerminal | .CraftingTerminal => {
+                let nb: Pos3 = Pos3.step(p, kf)
+                if !visited.contains(nb) {
+                    q_pos.push(nb)
+                    q_from.push(face_opposite(kf))
+                }
+            },
+            .LevelEmitter => {
+                let back: u8 = face_opposite(kf)
+                let nb: Pos3 = Pos3.step(p, back)
+                if !visited.contains(nb) {
+                    q_pos.push(nb)
+                    q_from.push(kf)
+                }
+            },
+            .BasicHopper => {
+                // Upstream AbstractInventoryHopperBlock.nextScan returns emptyList().
+            },
+            _ => {},
+        }
+    }
+    attached
+}
+
+priv fn apply_block_filter_if_any(w: TsWorld, pos: Pos3, base: FilterRule) -> FilterRule {
+    match w.block_filters.get_view(pos) {
+        .Some(bf) => FilterRule.wrap(base, bf.priority, bf.keep_last, bf.filter_item),
+        .None => base,
+    }
+}
+
+/// Scans all touching inventories, trims, and `InventoryInterface` blocks around an
+/// `InventoryConnector` at `conn_pos` (also updating `out_ifaces`).
+pub fn scan_connector_touching(
+    w: TsWorld,
+    conn_pos: Pos3,
+    mut out_eps: Vec<MergedEndpoint>,
+    mut out_ifaces: Vec<Pos3>,
+) needs { TsRead } {
+    if !TsRead.is_loaded(conn_pos) { return }
+    let r: i64 = w.config.inv_connector_scan_range.to_i64()
+    let max_r_sq: i64 = r * r
+    let only_trims: bool = w.config.only_trims
+    let outer_rule: FilterRule = apply_block_filter_if_any(w, conn_pos, FilterRule.none())
+
+    let checked: Set<Pos3> = Set.new<Pos3>()
+    let queue: Vec<Pos3> = Vec.new<Pos3>()
+    let _ = checked.insert(conn_pos)
+    queue.push(conn_pos)
+
+    let raw_pos: Vec<Pos3> = Vec.new<Pos3>()
+    let raw_face: Vec<u8> = Vec.new<u8>()
+    let found_filters: Vec<Pos3> = Vec.new<Pos3>()
+    let found_filter_set: Set<Pos3> = Set.new<Pos3>()
+
+    let head: u64 = 0u64
+    let max_visit: u64 = 16_384u64
+    while head < queue.len() && checked.len() < max_visit {
+        let cp: Pos3 = queue[head]
+        head += 1u64
+        for d in 0u8..6u8 {
+            let p: Pos3 = Pos3.step(cp, d)
+            if checked.contains(p) { continue }
+            if Pos3.dist_sqr_i64(p, conn_pos) >= max_r_sq { continue }
+            let _ = checked.insert(p)
+            if !TsRead.is_loaded(p) { continue }
+
+            // Check tracked mod blocks first.
+            if TsWorld.kind_at(w, p) is .Some(k) {
+                if BlockKind.is_trim(k) {
+                    queue.push(p)
+                    continue
+                }
+                if k == .Interface {
+                    out_ifaces.push(p)
+                    queue.push(p)
+                    continue
+                }
+                if k == .Connector {
+                    // Explicitly skipped (toms_storage:inventory_connector_skip) to prevent loops.
+                    continue
+                }
+                if k == .FilingCabinet || k == .OpenCrate || k == .Proxy {
+                    let bid: str = "toms_storage:${BlockKind.path(k)}"
+                    if !TsConfig.is_block_blocked(w.config, bid) && !is_connector_skip_id(bid, w.tags) {
+                        if resolve_leaf_endpoint(w, p, face_opposite(d)).is_some() {
+                            if w.block_filters.contains(p) && !found_filter_set.contains(p) {
+                                let _ = found_filter_set.insert(p)
+                                found_filters.push(p)
+                            }
+                            raw_pos.push(p)
+                            raw_face.push(face_opposite(d))
+                            if !only_trims { queue.push(p) }
+                        }
+                    }
+                }
+                continue
+            }
+
+            let sn: str = TsRead.block_state_name(p)
+            let bid: str = parse_block_state_id(sn)
+            if !bid.is_empty() && TagIndex.has_name(w.tags, "toms_storage:trims", prim.id_hash_full(bid)) {
+                queue.push(p)
+                continue
+            }
+            if !bid.is_empty() && (is_connector_skip_id(bid, w.tags) || TsConfig.is_block_blocked(w.config, bid)) {
+                continue
+            }
+            let opp: u8 = face_opposite(d)
+            if resolve_leaf_endpoint(w, p, opp).is_some() {
+                if w.block_filters.contains(p) && !found_filter_set.contains(p) {
+                    let _ = found_filter_set.insert(p)
+                    found_filters.push(p)
+                }
+                raw_pos.push(p)
+                raw_face.push(opp)
+                if !only_trims { queue.push(p) }
+                // Double-chest multiblock expansion (matches VanillaMultiblockInventories).
+                if is_vanilla_chest_id(bid) {
+                    let (_canon, partner_o, _sc) = canonicalize_vanilla_chest(p, sn)
+                    if partner_o is .Some(op) {
+                        if w.block_filters.contains(op) && !found_filter_set.contains(op) {
+                            let _ = found_filter_set.insert(op)
+                            found_filters.push(op)
+                        }
+                        if !checked.contains(op) {
+                            let _ = checked.insert(op)
+                            if !only_trims { queue.push(op) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build exclusion set of all blocks owned by discovered BlockFilters.
+    let excluded: Set<Pos3> = Set.new<Pos3>()
+    for fi in 0u64..found_filters.len() {
+        if w.block_filters.get_view(found_filters[fi]) is .Some(bf) {
+            for ci in 0u64..bf.connected.len() {
+                let _ = excluded.insert(bf.connected[ci])
+            }
+        }
+    }
+
+    for i in 0u64..raw_pos.len() {
+        let p: Pos3 = raw_pos[i]
+        if excluded.contains(p) { continue }
+        if resolve_leaf_endpoint(w, p, raw_face[i]) is .Some(ep0) {
+            let ep: MergedEndpoint = ep0
+            ep.rule = FilterRule.wrap(ep.rule, outer_rule.priority, outer_rule.keep_last, outer_rule.inner_filter)
+            out_eps.push(ep)
+        }
+    }
+
+    for fi in 0u64..found_filters.len() {
+        if w.block_filters.get_view(found_filters[fi]) is .Some(bf) {
+            if bf.skip { continue }
+            if resolve_leaf_endpoint(w, bf.main_pos, bf.side) is .Some(ep0) {
+                let ep: MergedEndpoint = ep0
+                let r1: FilterRule = FilterRule.wrap(FilterRule.none(), bf.priority, bf.keep_last, bf.filter_item)
+                ep.rule = FilterRule.wrap(r1, outer_rule.priority, outer_rule.keep_last, outer_rule.inner_filter)
+                out_eps.push(ep)
+            }
+        }
+    }
+}
+
+priv fn dedup_and_sort_endpoints(raw: Vec<MergedEndpoint>) -> Vec<MergedEndpoint> {
+    // Group by Priority HIGHEST (4) -> LOWEST (0) and deduplicate by canonical root (kind, pos, face).
+    // For unsided containers (chests, double chests, barrels, filing cabinets), face is FACE_NONE so
+    // two connectors touching opposite sides/halves collapse into a single endpoint.
+    let out: Vec<MergedEndpoint> = Vec.with_capacity<MergedEndpoint>(raw.len())
+    let p_ord: i32 = 4i32
+    while p_ord >= 0i32 {
+        let want_p: Priority = Priority.from_u8(p_ord.to_u8())
+        for i in 0u64..raw.len() {
+            let ep: MergedEndpoint = raw[i]
+            if ep.rule.priority != want_p { continue }
+            let dup: bool = false
+            for j in 0u64..out.len() {
+                if out[j].kind == ep.kind && out[j].pos == ep.pos && out[j].face == ep.face {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                out.push(ep)
+            }
+        }
+        p_ord -= 1i32
+    }
+    out
+}
+
+/// Builds the full merged, cycle-safe, priority-sorted, deduplicated endpoint list for a
+/// connector (or beacon-linked cable connector) at `root_pos`.
+pub fn build_connector_network(w: TsWorld, root_pos: Pos3) -> Vec<MergedEndpoint> needs { TsRead } {
+    let seen_conn: Set<Pos3> = Set.new<Pos3>()
+    let q: Vec<Pos3> = Vec.new<Pos3>()
+    let q_wrap: Vec<FilterRule> = Vec.new<FilterRule>()
+    q.push(root_pos)
+    q_wrap.push(FilterRule.none())
+    let raw: Vec<MergedEndpoint> = Vec.new<MergedEndpoint>()
+    let head: u64 = 0u64
+
+    while head < q.len() && seen_conn.len() < 1024u64 {
+        let cp: Pos3 = q[head]
+        let wrap: FilterRule = q_wrap[head]
+        head += 1u64
+        if seen_conn.contains(cp) { continue }
+        if !TsRead.is_loaded(cp) { continue }
+        let .Some(ci) = TsWorld.node_idx(w, cp) else { continue }
+        let k: BlockKind = w.nodes[ci].kind
+        let kf: u8 = w.nodes[ci].facing
+        if k != .Connector && !BlockKind.is_cable_connector(k) { continue }
+        let _ = seen_conn.insert(cp)
+
+        if k == .Connector {
+            let local_eps: Vec<MergedEndpoint> = Vec.new<MergedEndpoint>()
+            let local_ifs: Vec<Pos3> = Vec.new<Pos3>()
+            scan_connector_touching(w, cp, mut local_eps, mut local_ifs)
+            for i in 0u64..local_eps.len() {
+                let ep: MergedEndpoint = local_eps[i]
+                ep.rule = FilterRule.wrap(ep.rule, wrap.priority, wrap.keep_last, wrap.inner_filter)
+                raw.push(ep)
+            }
+            // Traverse cable network from this connector (and its touching interfaces).
+            let net_nodes: Vec<Pos3> = scan_cable_network(w, cp)
+            for i in 0u64..net_nodes.len() {
+                let np: Pos3 = net_nodes[i]
+                if !seen_conn.contains(np) {
+                    if TsWorld.kind_at(w, np) is .Some(nk) {
+                        if nk == .Connector || BlockKind.is_cable_connector(nk) {
+                            q.push(np)
+                            q_wrap.push(wrap)
+                        }
+                    }
+                }
+            }
+            for ii in 0u64..local_ifs.len() {
+                let if_nodes: Vec<Pos3> = scan_cable_network(w, local_ifs[ii])
+                for i in 0u64..if_nodes.len() {
+                    let np: Pos3 = if_nodes[i]
+                    if !seen_conn.contains(np) {
+                        if TsWorld.kind_at(w, np) is .Some(nk) {
+                            if nk == .Connector || BlockKind.is_cable_connector(nk) {
+                                q.push(np)
+                                q_wrap.push(wrap)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // CableConnector or CableConnectorFramed
+            let target: Pos3 = Pos3.step(cp, kf)
+            let cc_rule: FilterRule = apply_block_filter_if_any(w, cp, wrap)
+            let cc_skip: bool = match w.block_filters.get_view(cp) {
+                .Some(bf) => bf.skip,
+                .None => false,
+            }
+            let ch_id: Uuid128 = w.nodes[ci].cable_conn.channel
+            let is_beacon: bool = TsRead.is_loaded(target)
+                && parse_block_state_id(TsRead.block_state_name(target)) == "minecraft:beacon"
+            if is_beacon {
+                let my_lvl: i32 = calc_beacon_level(w, target)
+                if !Uuid128.is_nil(ch_id) && RemoteConnections.find_idx(w.remote, ch_id).is_some() {
+                    for ni in 0u64..w.nodes.len() {
+                        let ok: BlockKind = w.nodes[ni].kind
+                        if !BlockKind.is_cable_connector(ok) { continue }
+                        let op: Pos3 = w.nodes[ni].pos
+                        if op == cp || seen_conn.contains(op) { continue }
+                        if w.nodes[ni].cable_conn.channel != ch_id { continue }
+                        let ot: Pos3 = Pos3.step(op, w.nodes[ni].facing)
+                        let o_lvl: i32 = calc_beacon_level(w, ot)
+                        if is_link_accessible(w.config, cp, my_lvl, op, o_lvl) {
+                            q.push(op)
+                            q_wrap.push(wrap)
+                        }
+                    }
+                }
+            } else if !cc_skip && TsRead.is_loaded(target) {
+                if TsWorld.kind_at(w, target) is .Some(tk) {
+                    if tk == .Connector {
+                        if !seen_conn.contains(target) {
+                            q.push(target)
+                            q_wrap.push(cc_rule)
+                        }
+                    } else if tk == .Interface {
+                        if w.iface_owner.lookup(target) is .Some(owner) {
+                            if !seen_conn.contains(owner) {
+                                q.push(owner)
+                                q_wrap.push(cc_rule)
+                            }
+                        }
+                    } else if resolve_leaf_endpoint(w, target, face_opposite(kf)) is .Some(ep0) {
+                        let ep: MergedEndpoint = ep0
+                        ep.rule = cc_rule
+                        raw.push(ep)
+                    }
+                } else if resolve_leaf_endpoint(w, target, face_opposite(kf)) is .Some(ep0) {
+                    let ep: MergedEndpoint = ep0
+                    ep.rule = cc_rule
+                    raw.push(ep)
+                }
+            }
+            // Also propagate along cables attached to this cable connector.
+            let net_nodes: Vec<Pos3> = scan_cable_network(w, cp)
+            for i in 0u64..net_nodes.len() {
+                let np: Pos3 = net_nodes[i]
+                if !seen_conn.contains(np) {
+                    if TsWorld.kind_at(w, np) is .Some(nk) {
+                        if nk == .Connector || BlockKind.is_cable_connector(nk) {
+                            q.push(np)
+                            q_wrap.push(wrap)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dedup_and_sort_endpoints(raw)
+}
+
+/// Finds a connector (or beacon-linked cable connector) reachable over the cable network from `from`.
+pub fn find_network_connector(w: TsWorld, from: Pos3) -> Option<Pos3> needs { TsRead } {
+    let nodes: Vec<Pos3> = scan_cable_network(w, from)
+    for i in 0u64..nodes.len() {
+        let p: Pos3 = nodes[i]
+        if TsWorld.kind_facing_at(w, p) is .Some((k, kf)) {
+            if k == .Connector {
+                return .Some(p)
+            }
+            if BlockKind.is_cable_connector(k) {
+                let t: Pos3 = Pos3.step(p, kf)
+                if TsRead.is_loaded(t) && parse_block_state_id(TsRead.block_state_name(t)) == "minecraft:beacon" {
+                    return .Some(p)
+                }
+            }
+            if k == .Interface {
+                if w.iface_owner.lookup(p) is .Some(owner) {
+                    if TsWorld.kind_at(w, owner) is .Some(ok) {
+                        if ok == .Connector { return .Some(owner) }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves the storage endpoints backing a `NetworkInventory` (terminal, hopper side, or level emitter).
+/// Returns `(endpoints, is_network, is_valid)`.
+pub fn resolve_network_inventory(
+    w: TsWorld,
+    owner_pos: Pos3,
+    target_pos: Pos3,
+    target_face: u8,
+) -> (Vec<MergedEndpoint>, bool, bool) needs { TsRead } {
+    if TsRead.is_loaded(target_pos) {
+        // Direct connector or interface (or proxy pointing at one).
+        let cur: Pos3 = target_pos
+        let face: u8 = target_face
+        let visited: [Pos3; 16] = [pos3(0i32, 0i32, 0i32, 0i32); 16]
+        let vlen: u64 = 0u64
+        let looped: bool = false
+        while vlen < 16u64 {
+            if TsWorld.kind_facing_at(w, cur) is .Some((k, kf)) {
+                if k == .Proxy {
+                    for i in 0u64..vlen {
+                        if visited[i] == cur { looped = true }
+                    }
+                    if looped { break }
+                    visited[vlen] = cur
+                    vlen += 1u64
+                    cur = Pos3.step(cur, kf)
+                    face = face_opposite(kf)
+                    continue
+                }
+                if k == .Connector {
+                    return (build_connector_network(w, cur), true, true)
+                }
+                if k == .Interface {
+                    if w.iface_owner.lookup(cur) is .Some(own) {
+                        return (build_connector_network(w, own), true, true)
+                    }
+                    if find_network_connector(w, cur) is .Some(conn) {
+                        return (build_connector_network(w, conn), true, true)
+                    }
+                    return (Vec.new<MergedEndpoint>(), true, false)
+                }
+            }
+            break
+        }
+        if !looped {
+            if resolve_leaf_endpoint(w, cur, face) is .Some(ep) {
+                let single: Vec<MergedEndpoint> = Vec.with_capacity<MergedEndpoint>(1u64)
+                single.push(ep)
+                return (move single, false, true)
+            }
+        }
+    }
+    // Otherwise scan the cable network from `owner_pos` (or `target_pos` for hoppers whose nextScan is empty).
+    if find_network_connector(w, owner_pos) is .Some(conn) {
+        return (build_connector_network(w, conn), true, true)
+    }
+    if owner_pos != target_pos {
+        if find_network_connector(w, target_pos) is .Some(conn) {
+            return (build_connector_network(w, conn), true, true)
+        }
+    }
+    (Vec.new<MergedEndpoint>(), false, false)
+}
+
+/// Collects distinct present `ItemKey`s in a single endpoint (for `PolyFilter` evaluation).
+pub fn endpoint_present_keys(w: TsWorld, ep: MergedEndpoint) -> Vec<ItemKey> needs { TsRead } {
+    let out: Vec<ItemKey> = Vec.new<ItemKey>()
+    match ep.kind {
+        .Vanilla => {
+            for s in 0u16..ep.slot_count {
+                let st: ItemStack = TsRead.vanilla_slot(ep.pos, ep.face, s)
+                if !ItemStack.is_empty(st) && ItemKey.is_valid(st.key) && !out.contains(st.key) {
+                    out.push(st.key)
+                }
+            }
+        },
+        .FilingCabinet => {
+            if w.cabinets.get_view(ep.pos) is .Some(fc) {
+                for i in 0u64..fc.slots.len() {
+                    let st: ItemStack = fc.slots[i]
+                    if !ItemStack.is_empty(st) && !out.contains(st.key) {
+                        out.push(st.key)
+                    }
+                }
+            }
+        },
+        .OpenCrate => {
+            let ents: Vec<CrateEntityItem> = TsRead.crate_entities(Pos3.step(ep.pos, ep.face))
+            for i in 0u64..ents.len() {
+                let st: ItemStack = ents[i].stack
+                if !ItemStack.is_empty(st) && ItemKey.is_valid(st.key) && !out.contains(st.key) {
+                    out.push(st.key)
+                }
+            }
+        },
+        .PortBus => {
+            let pv: marrow.PortView = TsRead.portbus_at(ep.pos, ep.face)
+            if pv.present && pv.amount > 0i64 && pv.resource_hash != 0u64 && pv.meta_id != META_ID_INVALID {
+                out.push(ItemKey { hash: pv.resource_hash, meta_id: pv.meta_id })
+            }
+        },
+    }
+    out
+}
+
+priv fn add_term_entry(mut entries: Vec<TerminalEntry>, mut idx_map: Map<ItemKey, u32>, key: ItemKey, count: i64) {
+    if count <= 0i64 || !ItemKey.is_valid(key) { return }
+    if idx_map.lookup(key) is .Some(i) {
+        let iu: u64 = i.to_u64()
+        let cur: i64 = entries[iu].count
+        entries[iu].count = if std.i64.MAX - cur < count { std.i64.MAX } else { cur + count }
+        entries[iu].used_slots += 1u32
+    } else {
+        let i: u32 = entries.len().to_u32()
+        entries.push(TerminalEntry { key: key, count: count, used_slots: 1u32 })
+        idx_map.insert(key, i)
+    }
+}
+
+/// Aggregates all visible items and `UsageInfo` across `eps`.
+pub fn snapshot_endpoints(w: TsWorld, eps: [MergedEndpoint]) -> (Vec<TerminalEntry>, UsageInfo) needs { TsRead } {
+    let entries: Vec<TerminalEntry> = Vec.new<TerminalEntry>()
+    let idx_map: Map<ItemKey, u32> = Map.new<ItemKey, u32>()
+    let all_slots: i32 = 0i32
+    let free_slots: i32 = 0i32
+    let empty_keys: [ItemKey; 0] = []
+
+    for ei in 0u64..eps.len() {
+        let ep: MergedEndpoint = eps[ei]
+        let poly: Vec<ItemKey> = if FilterRule.needs_poly_snapshot(ep.rule) {
+            endpoint_present_keys(w, ep)
+        } else {
+            Vec.new<ItemKey>()
+        }
+        let poly_v: [ItemKey] = if poly.is_empty() { empty_keys } else { poly.view_of() }
+        match ep.kind {
+            .Vanilla => {
+                if !TsRead.is_loaded(ep.pos) { continue }
+                all_slots += ep.slot_count.to_i32()
+                for s in 0u16..ep.slot_count {
+                    let st: ItemStack = TsRead.vanilla_slot(ep.pos, ep.face, s)
+                    if ItemStack.is_empty(st) {
+                        free_slots += 1i32
+                    } else if ItemKey.is_valid(st.key) {
+                        if FilterRule.allows(ep.rule, st.key, poly_v, w.components, w.tags) {
+                            let avail: i64 = if ep.rule.keep_last { st.count - 1i64 } else { st.count }
+                            add_term_entry(mut entries, mut idx_map, st.key, avail)
+                        }
+                    }
+                }
+            },
+            .FilingCabinet => {
+                if w.cabinets.get_view(ep.pos) is .Some(fc) {
+                    all_slots += fc.slots.len().to_i32()
+                    free_slots += FilingCabinet.free_slots(fc).to_i32()
+                    if !ep.rule.keep_last {
+                        for i in 0u64..fc.slots.len() {
+                            let st: ItemStack = fc.slots[i]
+                            if !ItemStack.is_empty(st) && FilterRule.allows(ep.rule, st.key, poly_v, w.components, w.tags) {
+                                add_term_entry(mut entries, mut idx_map, st.key, st.count)
+                            }
+                        }
+                    }
+                }
+            },
+            .OpenCrate => {
+                let ents: Vec<CrateEntityItem> = TsRead.crate_entities(Pos3.step(ep.pos, ep.face))
+                all_slots += (ents.len() + 1u64).to_i32()
+                free_slots += 1i32
+                for i in 0u64..ents.len() {
+                    let st: ItemStack = ents[i].stack
+                    if !ItemStack.is_empty(st) && ItemKey.is_valid(st.key)
+                        && FilterRule.allows(ep.rule, st.key, poly_v, w.components, w.tags)
+                    {
+                        let avail: i64 = if ep.rule.keep_last { st.count - 1i64 } else { st.count }
+                        add_term_entry(mut entries, mut idx_map, st.key, avail)
+                    }
+                }
+            },
+            .PortBus => {
+                let pv: marrow.PortView = TsRead.portbus_at(ep.pos, ep.face)
+                if pv.present {
+                    all_slots += 1i32
+                    if pv.amount <= 0i64 || pv.resource_hash == 0u64 {
+                        free_slots += 1i32
+                    } else if pv.meta_id != META_ID_INVALID {
+                        let k: ItemKey = ItemKey { hash: pv.resource_hash, meta_id: pv.meta_id }
+                        if FilterRule.allows(ep.rule, k, poly_v, w.components, w.tags) {
+                            let avail: i64 = if ep.rule.keep_last { pv.amount - 1i64 } else { pv.amount }
+                            add_term_entry(mut entries, mut idx_map, k, avail)
+                        }
+                    }
+                }
+            },
+        }
+    }
+    (move entries, UsageInfo { inventories: eps.len().to_i32(), all_slots: all_slots, free_slots: free_slots })
+}
+
+/// Counts accessible units of `key` across `eps` (used by `LevelEmitter` and `GetHalf`/`GetQuarter`).
+pub fn count_in_endpoints(w: TsWorld, eps: [MergedEndpoint], key: ItemKey) -> i64 needs { TsRead } {
+    if !ItemKey.is_valid(key) { return 0i64 }
+    let (entries, _u) = snapshot_endpoints(w, eps)
+    for i in 0u64..entries.len() {
+        if entries[i].key == key { return entries[i].count }
+    }
+    0i64
+}
+
+/// Inserts `stack` across `eps` in priority order, returning the uninserted remainder stack.
+pub fn push_to_endpoints(mut w: TsWorld, eps: [MergedEndpoint], stack: ItemStack, simulate: bool) -> ItemStack needs { TsRead, TsWrite } {
+    if ItemStack.is_empty(stack) || !ItemKey.is_valid(stack.key) {
+        return stack
+    }
+    let rem: i64 = stack.count
+    let key: ItemKey = stack.key
+    let ms: i64 = ItemCatalog.max_stack(w.catalog, key.hash)
+    let item_is_shulker: bool = is_shulker_box_id(ItemCatalog.id_of(w.catalog, key.hash))
+    let empty_keys: [ItemKey; 0] = []
+
+    for ei in 0u64..eps.len() {
+        if rem <= 0i64 { break }
+        let ep: MergedEndpoint = eps[ei]
+        let poly: Vec<ItemKey> = if FilterRule.needs_poly_snapshot(ep.rule) {
+            endpoint_present_keys(w, ep)
+        } else {
+            Vec.new<ItemKey>()
+        }
+        let poly_v: [ItemKey] = if poly.is_empty() { empty_keys } else { poly.view_of() }
+        if !FilterRule.allows(ep.rule, key, poly_v, w.components, w.tags) { continue }
+
+        let put: i64 = match ep.kind {
+            .Vanilla => {
+                if !TsRead.is_loaded(ep.pos) { 0i64 }
+                else if key.meta_id != 0u32 && !TsRead.vanilla_supports_meta() { 0i64 }
+                else {
+                    // Verify container still exists at ep.pos before inserting (chest-broken guard).
+                    let sn: str = TsRead.block_state_name(ep.pos)
+                    let info: VanillaContainerInfo = vanilla_container_info(sn, ep.face)
+                    if !info.is_container { 0i64 }
+                    else {
+                        TsWrite.vanilla_insert(ep.pos, ep.face, ep.slot_count, ep.is_shulker, key, rem, ms, item_is_shulker, simulate)
+                    }
+                }
+            },
+            .FilingCabinet => {
+                if w.cabinets.remove(ep.pos) is .Some(fc0) {
+                    let fc: FilingCabinet = move fc0
+                    let n: i64 = FilingCabinet.insert(mut fc, key, rem, ms, simulate)
+                    if !simulate && n > 0i64 { w.dirty = true }
+                    w.cabinets.insert(ep.pos, move fc)
+                    n
+                } else { 0i64 }
+            },
+            .OpenCrate => {
+                let front: Pos3 = Pos3.step(ep.pos, ep.face)
+                if !TsRead.is_loaded(front) { 0i64 }
+                else { TsWrite.crate_spawn(front, key, rem, simulate) }
+            },
+            .PortBus => TsWrite.portbus_insert(ep.pos, ep.face, key, rem, simulate),
+        }
+        if put > 0i64 {
+            rem = if put >= rem { 0i64 } else { rem - put }
+        }
+    }
+    if rem <= 0i64 { ItemStack.empty() } else { ItemStack { key: key, count: rem } }
+}
+
+/// Extracts up to `max_amount` of exact `key` across `eps` in priority order.
+/// Returns the extracted `ItemStack` (empty if nothing extracted).
+pub fn pull_from_endpoints(mut w: TsWorld, eps: [MergedEndpoint], key: ItemKey, max_amount: i64, simulate: bool) -> ItemStack needs { TsRead, TsWrite } {
+    if max_amount <= 0i64 || !ItemKey.is_valid(key) {
+        return ItemStack.empty()
+    }
+    let got: i64 = 0i64
+    let empty_keys: [ItemKey; 0] = []
+
+    for ei in 0u64..eps.len() {
+        if got >= max_amount { break }
+        let need: i64 = max_amount - got
+        let ep: MergedEndpoint = eps[ei]
+        let poly: Vec<ItemKey> = if FilterRule.needs_poly_snapshot(ep.rule) {
+            endpoint_present_keys(w, ep)
+        } else {
+            Vec.new<ItemKey>()
+        }
+        let poly_v: [ItemKey] = if poly.is_empty() { empty_keys } else { poly.view_of() }
+        if !FilterRule.allows(ep.rule, key, poly_v, w.components, w.tags) { continue }
+
+        let took: i64 = match ep.kind {
+            .Vanilla => {
+                if !TsRead.is_loaded(ep.pos) { 0i64 }
+                else if key.meta_id != 0u32 && !TsRead.vanilla_supports_meta() { 0i64 }
+                else {
+                    let sn: str = TsRead.block_state_name(ep.pos)
+                    let info: VanillaContainerInfo = vanilla_container_info(sn, ep.face)
+                    if !info.is_container { 0i64 }
+                    else {
+                        TsWrite.vanilla_extract(ep.pos, ep.face, ep.slot_count, key, need, ep.rule.keep_last, simulate)
+                    }
+                }
+            },
+            .FilingCabinet => {
+                if w.cabinets.remove(ep.pos) is .Some(fc0) {
+                    let fc: FilingCabinet = move fc0
+                    let n: i64 = FilingCabinet.extract(mut fc, key, need, ep.rule.keep_last, simulate)
+                    if !simulate && n > 0i64 { w.dirty = true }
+                    w.cabinets.insert(ep.pos, move fc)
+                    n
+                } else { 0i64 }
+            },
+            .OpenCrate => {
+                if ep.rule.keep_last { 0i64 } else {
+                    let front: Pos3 = Pos3.step(ep.pos, ep.face)
+                    TsWrite.crate_extract(front, key, need, simulate)
+                }
+            },
+            .PortBus => {
+                let pv: marrow.PortView = TsRead.portbus_at(ep.pos, ep.face)
+                if !pv.present || pv.resource_hash != key.hash || pv.meta_id != key.meta_id { 0i64 }
+                else {
+                    let avail: i64 = if ep.rule.keep_last { pv.amount - 1i64 } else { pv.amount }
+                    let ask: i64 = if need < avail { need } else { avail }
+                    if ask <= 0i64 { 0i64 } else { TsWrite.portbus_extract(ep.pos, ep.face, key, ask, simulate) }
+                }
+            },
+        }
+        if took > 0i64 {
+            got += if took > need { need } else { took }
+        }
+    }
+    if got <= 0i64 { ItemStack.empty() } else { ItemStack { key: key, count: got } }
+}
+
+/// Refreshes a connector's cached touching `InventoryInterface` links.
+pub fn refresh_connector_interfaces(mut w: TsWorld, conn_pos: Pos3) needs { TsRead } {
+    let eps: Vec<MergedEndpoint> = Vec.new<MergedEndpoint>()
+    let ifs: Vec<Pos3> = Vec.new<Pos3>()
+    scan_connector_touching(w, conn_pos, mut eps, mut ifs)
+    if w.conn_ifaces.remove(conn_pos) is .Some(old_ifs) {
+        for i in 0u64..old_ifs.len() {
+            if w.iface_owner.lookup(old_ifs[i]) is .Some(own) {
+                if own == conn_pos {
+                    let _ = w.iface_owner.remove(old_ifs[i])
+                }
+            }
+        }
+    }
+    for i in 0u64..ifs.len() {
+        w.iface_owner.insert(ifs[i], conn_pos)
+    }
+    if !ifs.is_empty() {
+        w.conn_ifaces.insert(conn_pos, move ifs)
+    }
+}
+
+/// Steps one `BasicInventoryHopper` at `pos` (strictly simulate-before-commit, 1 item per cooldown).
+pub fn step_basic_hopper(mut w: TsWorld, pos: Pos3) -> bool needs { TsRead, TsWrite } {
+    let .Some(idx) = TsWorld.node_idx(w, pos) else { return false }
+    if w.nodes[idx].kind != .BasicHopper { return false }
+    let facing: u8 = w.nodes[idx].facing
+    let enabled: bool = TsRead.redstone_at(pos) == 0u8
+    if enabled != w.nodes[idx].hopper.enabled {
+        w.nodes[idx].hopper.enabled = enabled
+        let act_s: str = if enabled { "true" } else { "false" }
+        TsWrite.set_block_state_name(pos, "toms_storage:basic_inventory_hopper[active=${act_s},facing=${face_name(facing)}]")
+    }
+    let base_cd: i32 = if w.config.basic_hopper_cooldown < 1i32 { 1i32 } else { w.config.basic_hopper_cooldown }
+    if w.nodes[idx].hopper.cooldown > 0i32 {
+        w.nodes[idx].hopper.cooldown -= 1i32
+        return false
+    }
+    if !enabled { return false }
+
+    let top_pos: Pos3 = Pos3.step(pos, face_opposite(facing))
+    let bot_pos: Pos3 = Pos3.step(pos, facing)
+    let (top_eps, top_net, top_ok) = resolve_network_inventory(w, top_pos, top_pos, facing)
+    let (bot_eps, bot_net, bot_ok) = resolve_network_inventory(w, bot_pos, bot_pos, face_opposite(facing))
+    if !top_ok || !bot_ok || (!top_net && !bot_net) {
+        w.nodes[idx].hopper.cooldown = base_cd
+        return false
+    }
+    let filter: ItemStack = w.nodes[idx].hopper.filter
+    let has_filter: bool = !ItemStack.is_empty(filter)
+    // Upstream rule: exporting from a network requires a filter.
+    if top_net && !has_filter {
+        return false
+    }
+    let (cands, _u) = snapshot_endpoints(w, top_eps.view_of())
+    if cands.is_empty() {
+        w.nodes[idx].hopper.cooldown = base_cd
+        return false
+    }
+    let poly: Vec<ItemKey> = if has_filter && filter.key.hash == ts_hash(ITM_POLY_FILTER) {
+        let (b_ents, _bu) = snapshot_endpoints(w, bot_eps.view_of())
+        let ks: Vec<ItemKey> = Vec.with_capacity<ItemKey>(b_ents.len())
+        for i in 0u64..b_ents.len() { ks.push(b_ents[i].key) }
+        ks
+    } else {
+        Vec.new<ItemKey>()
+    }
+    let n: u64 = cands.len()
+    let start: u64 = w.nodes[idx].hopper.cursor.to_u64() % n
+    for off in 0u64..n {
+        let ci: u64 = (start + off) % n
+        let k: ItemKey = cands[ci].key
+        if has_filter && !eval_filter_stack(filter, k, poly.view_of(), w.components, w.tags, true) {
+            continue
+        }
+        // Simulate destination insert and source extract before committing (zero void, zero dupe).
+        let one: ItemStack = ItemStack { key: k, count: 1i64 }
+        let sim_rem: ItemStack = push_to_endpoints(mut w, bot_eps.view_of(), one, true)
+        if !ItemStack.is_empty(sim_rem) { continue }
+        let sim_pull: ItemStack = pull_from_endpoints(mut w, top_eps.view_of(), k, 1i64, true)
+        if sim_pull.count != 1i64 { continue }
+        let pulled: ItemStack = pull_from_endpoints(mut w, top_eps.view_of(), k, 1i64, false)
+        if pulled.count != 1i64 { continue }
+        let rem: ItemStack = push_to_endpoints(mut w, bot_eps.view_of(), pulled, false)
+        if !ItemStack.is_empty(rem) {
+            let back: ItemStack = push_to_endpoints(mut w, top_eps.view_of(), rem, false)
+            if !ItemStack.is_empty(back) {
+                TsWrite.drop_at(pos, back)
+            }
+            if TsWorld.node_idx(w, pos) is .Some(ri) {
+                w.nodes[ri].hopper.cooldown = base_cd
+            }
+            return false
+        }
+        if TsWorld.node_idx(w, pos) is .Some(ri) {
+            w.nodes[ri].hopper.cursor = ((ci + 1u64) % n).to_u32()
+            w.nodes[ri].hopper.cooldown = base_cd
+        }
+        return true
+    }
+    if TsWorld.node_idx(w, pos) is .Some(ri) {
+        w.nodes[ri].hopper.cooldown = base_cd
+    }
+    false
+}
+
+/// Steps one `LevelEmitter` at `pos`, updating `powered` state and emitted redstone (`0` or `15`).
+pub fn step_level_emitter(mut w: TsWorld, pos: Pos3) -> bool needs { TsRead, TsWrite } {
+    let .Some(idx) = TsWorld.node_idx(w, pos) else { return false }
+    if w.nodes[idx].kind != .LevelEmitter { return false }
+    let facing: u8 = w.nodes[idx].facing
+    let em: EmitterState = w.nodes[idx].emitter
+    let next_powered: bool = if ItemKey.is_valid(em.filter) {
+        let back_pos: Pos3 = Pos3.step(pos, face_opposite(facing))
+        let (eps, _is_net, ok) = resolve_network_inventory(w, pos, back_pos, facing)
+        let cnt: i64 = if ok { count_in_endpoints(w, eps.view_of(), em.filter) } else { 0i64 }
+        if em.less_than { cnt < em.count.to_i64() } else { cnt > em.count.to_i64() }
+    } else {
+        false
+    }
+    if next_powered != em.powered {
+        w.nodes[idx].emitter.powered = next_powered
+        w.dirty = true
+        let ps: str = if next_powered { "true" } else { "false" }
+        TsWrite.set_block_state_name(pos, "toms_storage:level_emitter[facing=${face_name(facing)},powered=${ps}]")
+        TsWrite.set_redstone(pos, if next_powered { 15u8 } else { 0u8 })
+        return true
+    }
+    false
+}
+
+/// Recomputes a Crafting Terminal's cached `craft_result`.
+pub fn refresh_terminal_craft_result(mut w: TsWorld, pos: Pos3) {
+    if w.terminals.remove(pos) is .Some(ts0) {
+        let ts: TerminalState = move ts0
+        ts.craft_result = match RecipeBook.match_grid(w.recipes, ts.craft_grid, w.tags) {
+            .Some(m) => m.output,
+            .None => ItemStack.empty(),
+        }
+        w.terminals.insert(pos, move ts)
+    }
+}
+
+/// Steps all periodic server-side block entities on `tick`.
+pub fn step_world_tick(mut w: TsWorld, tick: u64) needs { TsRead, TsWrite } {
+    // Reset per-tick crafting cooldowns.
+    let tkeys: Vec<Pos3> = Vec.new<Pos3>()
+    let tkv: [Pos3] = w.terminals.keys_view()
+    for i in 0u64..tkv.len() { tkeys.push(tkv[i]) }
+    for i in 0u64..tkeys.len() {
+        let tp: Pos3 = tkeys[i]
+        if w.terminals.remove(tp) is .Some(ts0) {
+            let ts: TerminalState = move ts0
+            ts.crafting_cooldown = 0i64
+            if tick % 40u64 == Pos3.phase(tp, 40u64) && TsRead.is_loaded(tp) {
+                ts.beacon_level = scan_nearby_beacon_level(w, tp)
+            }
+            w.terminals.insert(tp, move ts)
+        }
+    }
+
+    // Snapshot positions to avoid borrow conflicts while stepping.
+    let n: u64 = w.nodes.len()
+    let hoppers: Vec<Pos3> = Vec.new<Pos3>()
+    let emitters: Vec<Pos3> = Vec.new<Pos3>()
+    let connectors: Vec<Pos3> = Vec.new<Pos3>()
+    let cconns: Vec<Pos3> = Vec.new<Pos3>()
+    for i in 0u64..n {
+        let p: Pos3 = w.nodes[i].pos
+        let k: BlockKind = w.nodes[i].kind
+        if k == .BasicHopper {
+            hoppers.push(p)
+        } else if k == .LevelEmitter && tick % 10u64 == Pos3.phase(p, 10u64) {
+            emitters.push(p)
+        } else if k == .Connector && tick % 20u64 == Pos3.phase(p, 20u64) {
+            connectors.push(p)
+        } else if BlockKind.is_cable_connector(k) && tick % 20u64 == Pos3.phase(p, 20u64) {
+            cconns.push(p)
+        }
+    }
+    for i in 0u64..connectors.len() {
+        if TsRead.is_loaded(connectors[i]) {
+            refresh_connector_interfaces(mut w, connectors[i])
+        }
+    }
+    for i in 0u64..cconns.len() {
+        let p: Pos3 = cconns[i]
+        if TsWorld.node_idx(w, p) is .Some(ci) {
+            let f: u8 = w.nodes[ci].facing
+            let target: Pos3 = Pos3.step(p, f)
+            if TsRead.is_loaded(target) {
+                w.nodes[ci].cable_conn.beacon_level = calc_beacon_level(w, target)
+            }
+        }
+    }
+    for i in 0u64..hoppers.len() {
+        if TsRead.is_loaded(hoppers[i]) {
+            let _ = step_basic_hopper(mut w, hoppers[i])
+        }
+    }
+    for i in 0u64..emitters.len() {
+        if TsRead.is_loaded(emitters[i]) {
+            let _ = step_level_emitter(mut w, emitters[i])
+        }
+    }
+}

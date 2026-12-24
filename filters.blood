@@ -1,0 +1,378 @@
+namespace tomsstorage
+
+// Per-block `BlockFilter` configuration, item-filter evaluation
+// (`SimpleItemFilter`, `TagFilter`, `PolyFilter`, and stacked `MultiFilter`),
+// and the 512-slot `FilingCabinet` container.
+
+/// Per-block inventory configuration created and edited by `InventoryConfiguratorItem`.
+pub struct BlockFilter {
+    /// Main anchor block position owning this filter and its `filter_item`.
+    pub main_pos: Pos3
+    /// All block positions grouped under this filter (always includes `main_pos`).
+    pub connected: Vec<Pos3>
+    /// Accessed face of `main_pos` (`0..=5`, default `FACE_DOWN`).
+    pub side: u8
+    /// Storage priority (default `Priority.Normal`).
+    pub priority: Priority
+    /// When `true`, exclude this inventory from Inventory Connectors.
+    pub skip: bool
+    /// When `true`, retain the last 1 item in each slot during extraction/listing.
+    pub keep_last: bool
+    /// Optional real `IItemFilter` item stored in the single configurator slot.
+    pub filter_item: ItemStack
+}
+
+/// Creates a default `BlockFilter` anchored at `pos`.
+pub fn BlockFilter.new(pos: Pos3) -> BlockFilter {
+    let conn: Vec<Pos3> = Vec.with_capacity<Pos3>(2u64)
+    conn.push(pos)
+    BlockFilter {
+        main_pos: pos,
+        connected: move conn,
+        side: FACE_DOWN,
+        priority: Priority.Normal,
+        skip: false,
+        keep_last: false,
+        filter_item: ItemStack.empty(),
+    }
+}
+
+/// Clones a `BlockFilter`.
+pub fn BlockFilter.clone_filter(f: BlockFilter) -> BlockFilter {
+    let conn: Vec<Pos3> = Vec.with_capacity<Pos3>(f.connected.len())
+    for i in 0u64..f.connected.len() {
+        conn.push(f.connected[i])
+    }
+    BlockFilter {
+        main_pos: f.main_pos,
+        connected: move conn,
+        side: f.side,
+        priority: f.priority,
+        skip: f.skip,
+        keep_last: f.keep_last,
+        filter_item: f.filter_item,
+    }
+}
+
+/// Returns `true` when `pos` is in `f.connected`.
+@budget(max_heap_allocs: 0)
+pub fn BlockFilter.contains_pos(f: BlockFilter, pos: Pos3) -> bool {
+    for i in 0u64..f.connected.len() {
+        if f.connected[i] == pos { return true }
+    }
+    false
+}
+
+/// Adds `pos` to `f.connected` if absent and within `MAX_FILTER_CONNECTED`.
+pub fn BlockFilter.add_connected(mut f: BlockFilter, pos: Pos3) -> bool {
+    if pos.dim != f.main_pos.dim { return false }
+    if BlockFilter.contains_pos(f, pos) { return false }
+    if f.connected.len() >= MAX_FILTER_CONNECTED { return false }
+    f.connected.push(pos)
+    true
+}
+
+/// Removes `pos` from `f.connected` (never removes `f.main_pos`). Returns `true` if removed.
+pub fn BlockFilter.remove_connected(mut f: BlockFilter, pos: Pos3) -> bool {
+    if pos == f.main_pos { return false }
+    for i in 0u64..f.connected.len() {
+        if f.connected[i] == pos {
+            let last: u64 = f.connected.len() - 1u64
+            if i != last {
+                f.connected[i] = f.connected[last]
+            }
+            let _ = f.connected.pop() ?? pos
+            return true
+        }
+    }
+    false
+}
+
+/// Clears all extra connected blocks, keeping only `f.main_pos`.
+pub fn BlockFilter.reset_connected(mut f: BlockFilter) {
+    f.connected.clear()
+    f.connected.push(f.main_pos)
+}
+
+/// Evaluates a `SimpleFilterData` against `key` (zero-allocation).
+@budget(max_heap_allocs: 0)
+pub fn eval_simple_filter(d: SimpleFilterData, key: ItemKey) -> bool {
+    if !ItemKey.is_valid(key) { return false }
+    let matched: bool = false
+    for i in 0u64..9u64 {
+        let s: ItemKey = d.slots[i]
+        if s.hash == 0u64 { continue }
+        if d.match_comp {
+            if s.hash == key.hash && s.meta_id == key.meta_id {
+                matched = true
+                break
+            }
+        } else if s.hash == key.hash {
+            matched = true
+            break
+        }
+    }
+    matched == d.allow_list
+}
+
+/// Evaluates a `TagFilterData` against `key`.
+pub fn eval_tag_filter(d: TagFilterData, key: ItemKey, tags: TagIndex) -> bool {
+    if !ItemKey.is_valid(key) { return false }
+    let matched: bool = false
+    for i in 0u64..d.tags.len() {
+        if TagIndex.has_name(tags, d.tags[i], key.hash) {
+            matched = true
+            break
+        }
+    }
+    matched == d.allow_list
+}
+
+/// Evaluates a `PolyFilter` against `key` using the target inventory's currently present keys.
+@budget(max_heap_allocs: 0)
+pub fn eval_poly_filter(present: [ItemKey], key: ItemKey) -> bool {
+    if !ItemKey.is_valid(key) { return false }
+    for i in 0u64..present.len() {
+        if present[i].hash == key.hash && present[i].meta_id == key.meta_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates a single filter item stack (`ItemFilter`, `TagFilter`, `PolyFilter`, or exact-item
+/// ghost filter when `allow_plain_item` is `true` for `BasicInventoryHopper`).
+pub fn eval_filter_stack(
+    filter_item: ItemStack,
+    key: ItemKey,
+    present_in_target: [ItemKey],
+    comps: component.ComponentInternTable,
+    tags: TagIndex,
+    allow_plain_item: bool,
+) -> bool {
+    if ItemStack.is_empty(filter_item) { return true }
+    if !ItemKey.is_valid(key) { return false }
+    let fh: u64 = filter_item.key.hash
+    if fh == ts_hash(ITM_ITEM_FILTER) {
+        let d: SimpleFilterData = lookup_simple_filter(comps, filter_item.key.meta_id)
+        eval_simple_filter(d, key)
+    } else if fh == ts_hash(ITM_TAG_FILTER) {
+        let d: TagFilterData = lookup_tag_filter(comps, filter_item.key.meta_id)
+        eval_tag_filter(d, key, tags)
+    } else if fh == ts_hash(ITM_POLY_FILTER) {
+        eval_poly_filter(present_in_target, key)
+    } else if allow_plain_item {
+        filter_item.key.hash == key.hash && filter_item.key.meta_id == key.meta_id
+    } else {
+        true
+    }
+}
+
+/// Combined filter rule wrapping a single `MergedEndpoint` (supports up to 2 stacked layers:
+/// the inventory's own `BlockFilter` and the enclosing connector/cable-connector `BlockFilter`).
+@derive(Copy, Eq)
+pub struct FilterRule {
+    /// Combined priority (`Priority.add`).
+    pub priority: Priority
+    /// True when either layer requests `keep_last`.
+    pub keep_last: bool
+    /// Inner filter item (from target inventory's `BlockFilter`).
+    pub inner_filter: ItemStack
+    /// Outer filter item (from connector or cable connector's `BlockFilter`).
+    pub outer_filter: ItemStack
+}
+
+/// Returns an unfiltered default `FilterRule`.
+@budget(max_heap_allocs: 0)
+pub fn FilterRule.none() -> FilterRule {
+    FilterRule {
+        priority: Priority.Normal,
+        keep_last: false,
+        inner_filter: ItemStack.empty(),
+        outer_filter: ItemStack.empty(),
+    }
+}
+
+/// Wraps an existing `FilterRule` with an outer `BlockFilter`.
+@budget(max_heap_allocs: 0)
+pub fn FilterRule.wrap(base: FilterRule, prio: Priority, keep_last: bool, filter_item: ItemStack) -> FilterRule {
+    let inner: ItemStack = base.inner_filter
+    let outer: ItemStack = base.outer_filter
+    if !ItemStack.is_empty(filter_item) {
+        if ItemStack.is_empty(inner) {
+            inner = filter_item
+        } else {
+            outer = filter_item
+        }
+    }
+    FilterRule {
+        priority: Priority.add(base.priority, prio),
+        keep_last: base.keep_last || keep_last,
+        inner_filter: inner,
+        outer_filter: outer,
+    }
+}
+
+/// Returns `true` when `rule` contains a `PolyFilter` (so the caller should snapshot target keys).
+pub fn FilterRule.needs_poly_snapshot(rule: FilterRule) -> bool {
+    let ph: u64 = ts_hash(ITM_POLY_FILTER)
+    (!ItemStack.is_empty(rule.inner_filter) && rule.inner_filter.key.hash == ph)
+        || (!ItemStack.is_empty(rule.outer_filter) && rule.outer_filter.key.hash == ph)
+}
+
+/// Evaluates both layers of `rule` against `key`.
+pub fn FilterRule.allows(
+    rule: FilterRule,
+    key: ItemKey,
+    present_in_target: [ItemKey],
+    comps: component.ComponentInternTable,
+    tags: TagIndex,
+) -> bool {
+    eval_filter_stack(rule.inner_filter, key, present_in_target, comps, tags, false)
+        && eval_filter_stack(rule.outer_filter, key, present_in_target, comps, tags, false)
+}
+
+/// 512-slot Filing Cabinet storing variants (distinct `meta_id`) of a single unstackable item.
+pub struct FilingCabinet {
+    /// Fixed 512 slots; each non-empty slot holds count `1` of `locked_hash`.
+    pub slots: Vec<ItemStack>
+    /// Item hash locked by the currently stored items (`0` when completely empty).
+    pub locked_hash: u64
+    /// Cached count of occupied slots (`0..=512`).
+    pub used_count: u32
+    /// Monotonic revision counter bumped on every mutation.
+    pub rev: u64
+}
+
+/// Creates an empty 512-slot `FilingCabinet`.
+pub fn FilingCabinet.new() -> FilingCabinet {
+    FilingCabinet {
+        slots: Vec.filled<ItemStack>(FILING_CABINET_SLOTS, ItemStack.empty()),
+        locked_hash: 0u64,
+        used_count: 0u32,
+        rev: 1u64,
+    }
+}
+
+/// Recomputes `locked_hash` and `used_count` after deserialization.
+pub fn FilingCabinet.recompute(mut fc: FilingCabinet) {
+    let used: u32 = 0u32
+    let locked: u64 = 0u64
+    for i in 0u64..fc.slots.len() {
+        let s: ItemStack = fc.slots[i]
+        if !ItemStack.is_empty(s) {
+            if locked == 0u64 { locked = s.key.hash }
+            used += 1u32
+        }
+    }
+    fc.used_count = used
+    fc.locked_hash = if used == 0u32 { 0u64 } else { locked }
+    fc.rev += 1u64
+}
+
+/// Returns `true` when `key` (with `item_max_stack`) may be placed into `fc`.
+/// Matches upstream `FilingCabinetContainer.canPlaceItem`: only `max_stack == 1` items,
+/// and once non-empty only items sharing `locked_hash`.
+@budget(max_heap_allocs: 0)
+pub fn FilingCabinet.can_place(fc: FilingCabinet, key: ItemKey, item_max_stack: i64) -> bool {
+    if !ItemKey.is_valid(key) || item_max_stack != 1i64 {
+        return false
+    }
+    if fc.locked_hash != 0u64 {
+        key.hash == fc.locked_hash
+    } else {
+        true
+    }
+}
+
+/// Returns the stack at `slot` (`0..512`), or empty if out of range.
+@budget(max_heap_allocs: 0)
+pub fn FilingCabinet.get(fc: FilingCabinet, slot: u64) -> ItemStack {
+    if slot >= fc.slots.len() { ItemStack.empty() } else { fc.slots[slot] }
+}
+
+/// Sets `slot` directly (caller must validate `can_place` and `count <= 1`).
+pub fn FilingCabinet.set(mut fc: FilingCabinet, slot: u64, stack: ItemStack) -> bool {
+    if slot >= fc.slots.len() { return false }
+    let prev: ItemStack = fc.slots[slot]
+    let next: ItemStack = if ItemStack.is_empty(stack) {
+        ItemStack.empty()
+    } else {
+        if !ItemKey.is_valid(stack.key) || stack.count != 1i64 { return false }
+        if fc.locked_hash != 0u64 && fc.locked_hash != stack.key.hash {
+            // Allow replacing the sole remaining item with a different unstackable item.
+            if !(fc.used_count == 1u32 && !ItemStack.is_empty(prev)) {
+                return false
+            }
+        }
+        stack
+    }
+    let was_occ: bool = !ItemStack.is_empty(prev)
+    let now_occ: bool = !ItemStack.is_empty(next)
+    fc.slots[slot] = next
+    if !was_occ && now_occ {
+        fc.used_count += 1u32
+        fc.locked_hash = next.key.hash
+    } else if was_occ && !now_occ {
+        if fc.used_count > 0u32 { fc.used_count -= 1u32 }
+        if fc.used_count == 0u32 { fc.locked_hash = 0u64 }
+    } else if was_occ && now_occ {
+        fc.locked_hash = next.key.hash
+    }
+    fc.rev += 1u64
+    true
+}
+
+/// Inserts up to `amount` units of `key` (each occupying 1 slot). Returns exact count inserted.
+pub fn FilingCabinet.insert(mut fc: FilingCabinet, key: ItemKey, amount: i64, item_max_stack: i64, simulate: bool) -> i64 {
+    if amount <= 0i64 || !FilingCabinet.can_place(fc, key, item_max_stack) {
+        return 0i64
+    }
+    let free: i64 = (fc.slots.len().to_u32() - fc.used_count).to_i64()
+    let want: i64 = if amount < free { amount } else { free }
+    if want <= 0i64 { return 0i64 }
+    if simulate { return want }
+    let done: i64 = 0i64
+    for i in 0u64..fc.slots.len() {
+        if done >= want { break }
+        if ItemStack.is_empty(fc.slots[i]) {
+            fc.slots[i] = ItemStack { key: key, count: 1i64 }
+            fc.used_count += 1u32
+            fc.locked_hash = key.hash
+            done += 1i64
+        }
+    }
+    if done > 0i64 { fc.rev += 1u64 }
+    done
+}
+
+/// Extracts up to `max_amount` units of exact `key`. When `keep_last` is `true`, each slot has
+/// at most 1 item so 0 items can be extracted (matching upstream `count - 1`).
+pub fn FilingCabinet.extract(mut fc: FilingCabinet, key: ItemKey, max_amount: i64, keep_last: bool, simulate: bool) -> i64 {
+    if max_amount <= 0i64 || keep_last || !ItemKey.is_valid(key) || fc.locked_hash != key.hash {
+        return 0i64
+    }
+    let done: i64 = 0i64
+    for i in 0u64..fc.slots.len() {
+        if done >= max_amount { break }
+        let s: ItemStack = fc.slots[i]
+        if !ItemStack.is_empty(s) && s.key == key {
+            if !simulate {
+                fc.slots[i] = ItemStack.empty()
+                if fc.used_count > 0u32 { fc.used_count -= 1u32 }
+            }
+            done += 1i64
+        }
+    }
+    if !simulate && done > 0i64 {
+        if fc.used_count == 0u32 { fc.locked_hash = 0u64 }
+        fc.rev += 1u64
+    }
+    done
+}
+
+/// Returns the number of empty slots (`0..=512`).
+@budget(max_heap_allocs: 0)
+pub fn FilingCabinet.free_slots(fc: FilingCabinet) -> u32 {
+    fc.slots.len().to_u32() - fc.used_count
+}

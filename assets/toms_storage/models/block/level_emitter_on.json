@@ -1,0 +1,6 @@
+{
+  "parent": "toms_storage:block/level_emitter_template",
+  "textures": {
+    "torch": "minecraft:block/redstone_torch"
+  }
+}

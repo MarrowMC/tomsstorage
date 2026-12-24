@@ -1,0 +1,478 @@
+namespace tomsstorage
+
+// Versioned, integrity-checked (`xxh64`), fail-closed binary world save codec
+// (`TSAV` v1). Never persists `active_screen`, focus, or carried cursor state.
+
+/// Save blob magic (`"TSAV"` little-endian).
+pub const SAVE_MAGIC: u32 = 0x56415354u32
+/// Save blob format version.
+pub const SAVE_VERSION: u32 = 1u32
+/// Header size: `magic:u32, version:u32, total_len:u32, flags:u32, checksum:u64`.
+pub const SAVE_HEADER_BYTES: u64 = 24u64
+/// Maximum accepted save blob size (`16 MiB`).
+pub const SAVE_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const SAVE_HASH_SEED: u64 = 0x5453_4156_3030_3031u64
+
+/// Errors returned by `decode_world_save`.
+@derive(Copy, Eq)
+pub enum SaveError {
+    /// Buffer shorter than header or declared length.
+    Truncated
+    /// Buffer exceeds `SAVE_MAX_BYTES`.
+    TooLarge
+    /// Bad magic or unsupported version/flags.
+    BadHeader
+    /// `xxh64` body checksum mismatch.
+    ChecksumMismatch
+    /// Invalid field value, count cap exceeded, invalid UTF-8, or trailing bytes.
+    Corrupt
+}
+
+priv struct Cursor {
+    pub off: u64
+}
+
+priv fn put_pos(mut b: std.bytes.Bytes, p: Pos3) {
+    let tmp: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut tmp, 0u64, p.dim)
+    wire.put_i32_le(mut tmp, 4u64, p.x)
+    wire.put_i32_le(mut tmp, 8u64, p.y)
+    wire.put_i32_le(mut tmp, 12u64, p.z)
+    b.push_bytes(tmp)
+}
+
+priv fn put_i32(mut b: std.bytes.Bytes, v: i32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn put_i64(mut b: std.bytes.Bytes, v: i64) {
+    let tmp: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn put_stack(mut b: std.bytes.Bytes, s: ItemStack) {
+    if ItemStack.is_empty(s) {
+        b.push_u64_le(0u64)
+        b.push_u32_le(0u32)
+        put_i64(mut b, 0i64)
+    } else {
+        b.push_u64_le(s.key.hash)
+        b.push_u32_le(s.key.meta_id)
+        put_i64(mut b, s.count)
+    }
+}
+
+priv fn put_str(mut b: std.bytes.Bytes, s: str, max_len: u64) {
+    let t: str = truncate_utf8(s, max_len)
+    let tb: [u8] = t
+    b.push_u16_le(tb.len().to_u16())
+    b.push_bytes(tb)
+}
+
+priv fn rd_u8(raw: [u8], mut c: Cursor) -> Option<u8> {
+    if raw.len() - c.off < 1u64 { return .None }
+    let v: u8 = raw[c.off]
+    c.off += 1u64
+    .Some(v)
+}
+
+priv fn rd_u16(raw: [u8], mut c: Cursor) -> Option<u16> {
+    if raw.len() - c.off < 2u64 { return .None }
+    let v: u16 = wire.get_u16_le(raw, c.off)
+    c.off += 2u64
+    .Some(v)
+}
+
+priv fn rd_u32(raw: [u8], mut c: Cursor) -> Option<u32> {
+    if raw.len() - c.off < 4u64 { return .None }
+    let v: u32 = wire.get_u32_le(raw, c.off)
+    c.off += 4u64
+    .Some(v)
+}
+
+priv fn rd_i32(raw: [u8], mut c: Cursor) -> Option<i32> {
+    if raw.len() - c.off < 4u64 { return .None }
+    let v: i32 = wire.get_i32_le(raw, c.off)
+    c.off += 4u64
+    .Some(v)
+}
+
+priv fn rd_u64(raw: [u8], mut c: Cursor) -> Option<u64> {
+    if raw.len() - c.off < 8u64 { return .None }
+    let v: u64 = wire.get_u64_le(raw, c.off)
+    c.off += 8u64
+    .Some(v)
+}
+
+priv fn rd_i64(raw: [u8], mut c: Cursor) -> Option<i64> {
+    if raw.len() - c.off < 8u64 { return .None }
+    let v: i64 = wire.get_i64_le(raw, c.off)
+    c.off += 8u64
+    .Some(v)
+}
+
+priv fn rd_pos(raw: [u8], mut c: Cursor) -> Option<Pos3> {
+    let .Some(d) = rd_i32(raw, mut c) else { return .None }
+    let .Some(x) = rd_i32(raw, mut c) else { return .None }
+    let .Some(y) = rd_i32(raw, mut c) else { return .None }
+    let .Some(z) = rd_i32(raw, mut c) else { return .None }
+    .Some(Pos3 { dim: d, x: x, y: y, z: z })
+}
+
+priv fn rd_stack(raw: [u8], mut c: Cursor) -> Option<ItemStack> {
+    let .Some(h) = rd_u64(raw, mut c) else { return .None }
+    let .Some(m) = rd_u32(raw, mut c) else { return .None }
+    let .Some(cnt) = rd_i64(raw, mut c) else { return .None }
+    if cnt < 0i64 || m == META_ID_INVALID { return .None }
+    if h == 0u64 {
+        if cnt != 0i64 || m != 0u32 { return .None }
+        return .Some(ItemStack.empty())
+    }
+    if cnt == 0i64 { return .None }
+    .Some(ItemStack.new(h, m, cnt))
+}
+
+priv fn rd_str(raw: [u8], mut c: Cursor, max_len: u64) -> Option<str> {
+    let .Some(ln_u16) = rd_u16(raw, mut c) else { return .None }
+    let ln: u64 = ln_u16.to_u64()
+    if ln > max_len || raw.len() - c.off < ln { return .None }
+    let sl: [u8] = raw[c.off..c.off + ln]
+    c.off += ln
+    try {
+        let s: str = std.text.from_utf8_slice(sl)?
+        .Some(move s)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Encodes all persistent world-scoped state of `w` into a `TSAV` v1 blob.
+pub fn encode_world_save(w: TsWorld) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    // Reserve 24-byte header.
+    for _i in 0u64..SAVE_HEADER_BYTES { b.push_byte(0u8) }
+
+    // 1. Blood-range MCP1 components.
+    let comp_ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(w.components)
+    let saved_ids: Vec<u32> = Vec.new<u32>()
+    for i in 0u64..comp_ids.len() {
+        let mid: u32 = comp_ids[i]
+        if mid >= component.BLOOD_META_ID_MIN && mid <= component.BLOOD_META_ID_MAX {
+            if component.ComponentInternTable.lookup_by_id(w.components, mid) is .Some(raw) {
+                if raw.len() > 0u64 && raw.len() <= 65535u64 {
+                    saved_ids.push(mid)
+                }
+            }
+        }
+    }
+    b.push_u32_le(saved_ids.len().to_u32())
+    for i in 0u64..saved_ids.len() {
+        let mid: u32 = saved_ids[i]
+        b.push_u32_le(mid)
+        if component.ComponentInternTable.lookup_by_id(w.components, mid) is .Some(raw) {
+            b.push_u32_le(raw.len().to_u32())
+            b.push_bytes(raw)
+        } else {
+            b.push_u32_le(0u32)
+        }
+    }
+
+    // 2. Block nodes.
+    b.push_u32_le(w.nodes.len().to_u32())
+    for i in 0u64..w.nodes.len() {
+        let p: Pos3 = w.nodes[i].pos
+        let k: BlockKind = w.nodes[i].kind
+        put_pos(mut b, p)
+        b.push_byte(BlockKind.to_u8(k))
+        b.push_byte(w.nodes[i].facing)
+        put_str(mut b, w.nodes[i].paint_state, 256u64)
+        if k == .BasicHopper {
+            put_stack(mut b, w.nodes[i].hopper.filter)
+            put_i32(mut b, w.nodes[i].hopper.cooldown)
+            b.push_byte(if w.nodes[i].hopper.enabled { 1u8 } else { 0u8 })
+        } else if k == .LevelEmitter {
+            b.push_u64_le(w.nodes[i].emitter.filter.hash)
+            b.push_u32_le(w.nodes[i].emitter.filter.meta_id)
+            put_i32(mut b, w.nodes[i].emitter.count)
+            b.push_byte((if w.nodes[i].emitter.less_than { 1u8 } else { 0u8 })
+                | (if w.nodes[i].emitter.powered { 2u8 } else { 0u8 }))
+        } else if BlockKind.is_cable_connector(k) {
+            b.push_u64_le(w.nodes[i].cable_conn.channel.hi)
+            b.push_u64_le(w.nodes[i].cable_conn.channel.lo)
+        } else if BlockKind.is_terminal(k) {
+            if w.terminals.get_view(p) is .Some(ts) {
+                b.push_u32_le(ts.sorting)
+                b.push_u32_le(ts.search_type)
+                b.push_u32_le(ts.modes)
+                put_str(mut b, ts.last_search, MAX_SEARCH_BYTES)
+                if k == .CraftingTerminal {
+                    for gi in 0u64..9u64 {
+                        put_stack(mut b, ts.craft_grid[gi])
+                    }
+                }
+            } else {
+                b.push_u32_le(0u32)
+                b.push_u32_le(0u32)
+                b.push_u32_le(0u32)
+                b.push_u16_le(0u16)
+                if k == .CraftingTerminal {
+                    for _gi in 0u64..9u64 { put_stack(mut b, ItemStack.empty()) }
+                }
+            }
+        } else if k == .FilingCabinet {
+            if w.cabinets.get_view(p) is .Some(fc) {
+                let occ: u16 = 0u16
+                for si in 0u64..fc.slots.len() {
+                    if !ItemStack.is_empty(fc.slots[si]) { occ += 1u16 }
+                }
+                b.push_u16_le(occ)
+                for si in 0u64..fc.slots.len() {
+                    let st: ItemStack = fc.slots[si]
+                    if !ItemStack.is_empty(st) {
+                        b.push_u16_le(si.to_u16())
+                        b.push_u64_le(st.key.hash)
+                        b.push_u32_le(st.key.meta_id)
+                    }
+                }
+            } else {
+                b.push_u16_le(0u16)
+            }
+        }
+    }
+
+    // 3. BlockFilters.
+    let fkeys: [Pos3] = w.block_filters.keys_view()
+    b.push_u32_le(fkeys.len().to_u32())
+    for i in 0u64..fkeys.len() {
+        let kp: Pos3 = fkeys[i]
+        if w.block_filters.get_view(kp) is .Some(bf) {
+            put_pos(mut b, bf.main_pos)
+            b.push_byte(bf.side)
+            b.push_byte(Priority.to_u8(bf.priority))
+            b.push_byte((if bf.skip { 1u8 } else { 0u8 }) | (if bf.keep_last { 2u8 } else { 0u8 }))
+            put_stack(mut b, bf.filter_item)
+            let cn: u64 = if bf.connected.len() > MAX_FILTER_CONNECTED { MAX_FILTER_CONNECTED } else { bf.connected.len() }
+            b.push_u16_le(cn.to_u16())
+            for ci in 0u64..cn {
+                put_pos(mut b, bf.connected[ci])
+            }
+        }
+    }
+
+    // 4. RemoteConnections.
+    b.push_u64_le(w.remote.next_seq)
+    b.push_u32_le(w.remote.channels.len().to_u32())
+    for i in 0u64..w.remote.channels.len() {
+        b.push_u64_le(w.remote.channels[i].id.hi)
+        b.push_u64_le(w.remote.channels[i].id.lo)
+        b.push_u64_le(w.remote.channels[i].owner.hi)
+        b.push_u64_le(w.remote.channels[i].owner.lo)
+        b.push_byte(if w.remote.channels[i].is_public { 1u8 } else { 0u8 })
+        put_str(mut b, w.remote.channels[i].owner_name, 64u64)
+        put_str(mut b, w.remote.channels[i].display_name, MAX_CHANNEL_NAME_BYTES)
+    }
+
+    let out: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    let total: u64 = out.len()
+    let csum: u64 = std.hash.xxh64(out.view_of()[SAVE_HEADER_BYTES..total], SAVE_HASH_SEED)
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, SAVE_MAGIC)
+    wire.put_u32_le(mut out.view_of_mut(), 4u64, SAVE_VERSION)
+    wire.put_u32_le(mut out.view_of_mut(), 8u64, total.to_u32())
+    wire.put_u32_le(mut out.view_of_mut(), 12u64, 0u32)
+    wire.put_u64_le(mut out.view_of_mut(), 16u64, csum)
+    out
+}
+
+/// Decodes a `TSAV` v1 blob into `w` atomically (leaves `w` untouched on any error).
+pub fn decode_world_save(raw: [u8], mut w: TsWorld) -> Result<(), SaveError> {
+    let n: u64 = raw.len()
+    if n < SAVE_HEADER_BYTES { return .Err(.Truncated) }
+    if n > SAVE_MAX_BYTES { return .Err(.TooLarge) }
+    let magic: u32 = wire.get_u32_le(raw, 0u64)
+    let ver: u32 = wire.get_u32_le(raw, 4u64)
+    let decl: u64 = wire.get_u32_le(raw, 8u64).to_u64()
+    let flags: u32 = wire.get_u32_le(raw, 12u64)
+    let csum: u64 = wire.get_u64_le(raw, 16u64)
+    if magic != SAVE_MAGIC || ver != SAVE_VERSION || flags != 0u32 { return .Err(.BadHeader) }
+    if decl < SAVE_HEADER_BYTES || decl > n { return .Err(.Truncated) }
+    if decl != n { return .Err(.Corrupt) }
+    let got_csum: u64 = std.hash.xxh64(raw[SAVE_HEADER_BYTES..n], SAVE_HASH_SEED)
+    if got_csum != csum { return .Err(.ChecksumMismatch) }
+
+    let c: Cursor = Cursor { off: SAVE_HEADER_BYTES }
+    let comps: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    let .Some(comp_n) = rd_u32(raw, mut c) else { return .Err(.Truncated) }
+    if comp_n.to_u64() > 65_536u64 { return .Err(.Corrupt) }
+    for _i in 0u32..comp_n {
+        let .Some(mid) = rd_u32(raw, mut c) else { return .Err(.Truncated) }
+        let .Some(plen_u32) = rd_u32(raw, mut c) else { return .Err(.Truncated) }
+        let plen: u64 = plen_u32.to_u64()
+        if mid < component.BLOOD_META_ID_MIN || mid > component.BLOOD_META_ID_MAX { return .Err(.Corrupt) }
+        if plen == 0u64 || plen > 65535u64 || n - c.off < plen { return .Err(.Corrupt) }
+        let slice: [u8] = raw[c.off..c.off + plen]
+        c.off += plen
+        if !component.ComponentInternTable.insert_with_id(mut comps, mid, slice) {
+            return .Err(.Corrupt)
+        }
+    }
+
+    let .Some(node_n) = rd_u32(raw, mut c) else { return .Err(.Truncated) }
+    if node_n.to_u64() > MAX_WORLD_NODES { return .Err(.Corrupt) }
+    let nodes: Vec<BlockNode> = Vec.with_capacity<BlockNode>(node_n.to_u64())
+    let node_by_pos: Map<Pos3, u32> = Map.new<Pos3, u32>()
+    let terminals: Map<Pos3, TerminalState> = Map.new<Pos3, TerminalState>()
+    let cabinets: Map<Pos3, FilingCabinet> = Map.new<Pos3, FilingCabinet>()
+
+    for _i in 0u32..node_n {
+        let .Some(p) = rd_pos(raw, mut c) else { return .Err(.Truncated) }
+        if node_by_pos.contains(p) { return .Err(.Corrupt) }
+        let .Some(kb) = rd_u8(raw, mut c) else { return .Err(.Truncated) }
+        let .Some(k) = BlockKind.from_u8(kb) else { return .Err(.Corrupt) }
+        let .Some(facing) = rd_u8(raw, mut c) else { return .Err(.Truncated) }
+        if facing >= 6u8 { return .Err(.Corrupt) }
+        let .Some(paint) = rd_str(raw, mut c, 256u64) else { return .Err(.Corrupt) }
+        let node: BlockNode = BlockNode.new(p, k, facing)
+        node.paint_state = move paint
+        if k == .BasicHopper {
+            let .Some(hf) = rd_stack(raw, mut c) else { return .Err(.Corrupt) }
+            let .Some(cd) = rd_i32(raw, mut c) else { return .Err(.Truncated) }
+            let .Some(en) = rd_u8(raw, mut c) else { return .Err(.Truncated) }
+            if en > 1u8 || cd < 0i32 || cd > 1000i32 { return .Err(.Corrupt) }
+            node.hopper = HopperState { filter: hf, cooldown: cd, enabled: en == 1u8, cursor: 0u32 }
+        } else if k == .LevelEmitter {
+            let .Some(fh) = rd_u64(raw, mut c) else { return .Err(.Truncated) }
+            let .Some(fm) = rd_u32(raw, mut c) else { return .Err(.Truncated) }
+            let .Some(cnt) = rd_i32(raw, mut c) else { return .Err(.Truncated) }
+            let .Some(fl) = rd_u8(raw, mut c) else { return .Err(.Truncated) }
+            if fm == META_ID_INVALID || cnt < 0i32 || (fl & 0xFCu8) != 0u8 { return .Err(.Corrupt) }
+            node.emitter = EmitterState {
+                filter: if fh == 0u64 { ItemKey.empty() } else { ItemKey { hash: fh, meta_id: fm } },
+                count: cnt,
+                less_than: (fl & 1u8) != 0u8,
+                powered: (fl & 2u8) != 0u8,
+            }
+        } else if BlockKind.is_cable_connector(k) {
+            let .Some(hi) = rd_u64(raw, mut c) else { return .Err(.Truncated) }
+            let .Some(lo) = rd_u64(raw, mut c) else { return .Err(.Truncated) }
+            node.cable_conn = CableConnState { channel: Uuid128 { hi: hi, lo: lo }, beacon_level: -1i32 }
+        } else if BlockKind.is_terminal(k) {
+            let .Some(sorting) = rd_u32(raw, mut c) else { return .Err(.Truncated) }
+            let .Some(st) = rd_u32(raw, mut c) else { return .Err(.Truncated) }
+            let .Some(modes) = rd_u32(raw, mut c) else { return .Err(.Truncated) }
+            let .Some(ls) = rd_str(raw, mut c, MAX_SEARCH_BYTES) else { return .Err(.Corrupt) }
+            if (sorting & SORT_TYPE_MASK) > 5u32 || (modes & MODE_CTRL_MASK) > 2u32 { return .Err(.Corrupt) }
+            let ts: TerminalState = TerminalState.new()
+            ts.sorting = sorting & (SORT_TYPE_MASK | SORT_REVERSE | SORT_NO_GHOST)
+            ts.search_type = st & 0x0Fu32
+            ts.modes = modes & (MODE_CTRL_MASK | MODE_TALL | MODE_PULL_PLAYER)
+            ts.last_search = move ls
+            if k == .CraftingTerminal {
+                for gi in 0u64..9u64 {
+                    let .Some(gs) = rd_stack(raw, mut c) else { return .Err(.Corrupt) }
+                    if gs.count > 99i64 { return .Err(.Corrupt) }
+                    ts.craft_grid[gi] = gs
+                }
+                ts.craft_result = match RecipeBook.match_grid(w.recipes, ts.craft_grid, w.tags) {
+                    .Some(m) => m.output,
+                    .None => ItemStack.empty(),
+                }
+            }
+            terminals.insert(p, move ts)
+        } else if k == .FilingCabinet {
+            let .Some(occ) = rd_u16(raw, mut c) else { return .Err(.Truncated) }
+            if occ.to_u64() > FILING_CABINET_SLOTS { return .Err(.Corrupt) }
+            let fc: FilingCabinet = FilingCabinet.new()
+            let locked: u64 = 0u64
+            for _oi in 0u16..occ {
+                let .Some(si) = rd_u16(raw, mut c) else { return .Err(.Truncated) }
+                let .Some(sh) = rd_u64(raw, mut c) else { return .Err(.Truncated) }
+                let .Some(sm) = rd_u32(raw, mut c) else { return .Err(.Truncated) }
+                if si.to_u64() >= FILING_CABINET_SLOTS || sh == 0u64 || sm == META_ID_INVALID { return .Err(.Corrupt) }
+                if !ItemStack.is_empty(fc.slots[si.to_u64()]) { return .Err(.Corrupt) }
+                if locked == 0u64 { locked = sh } else if locked != sh { return .Err(.Corrupt) }
+                fc.slots[si.to_u64()] = ItemStack.new(sh, sm, 1i64)
+            }
+            FilingCabinet.recompute(mut fc)
+            cabinets.insert(p, move fc)
+        }
+        let idx: u32 = nodes.len().to_u32()
+        nodes.push(move node)
+        node_by_pos.insert(p, idx)
+    }
+
+    let .Some(flt_n) = rd_u32(raw, mut c) else { return .Err(.Truncated) }
+    if flt_n.to_u64() > MAX_WORLD_NODES { return .Err(.Corrupt) }
+    let filters: Map<Pos3, BlockFilter> = Map.new<Pos3, BlockFilter>()
+    for _i in 0u32..flt_n {
+        let .Some(mp) = rd_pos(raw, mut c) else { return .Err(.Truncated) }
+        let .Some(side) = rd_u8(raw, mut c) else { return .Err(.Truncated) }
+        let .Some(pr) = rd_u8(raw, mut c) else { return .Err(.Truncated) }
+        let .Some(fl) = rd_u8(raw, mut c) else { return .Err(.Truncated) }
+        let .Some(fi) = rd_stack(raw, mut c) else { return .Err(.Corrupt) }
+        let .Some(cn) = rd_u16(raw, mut c) else { return .Err(.Truncated) }
+        if side >= 6u8 || pr > 4u8 || (fl & 0xFCu8) != 0u8 || cn.to_u64() > MAX_FILTER_CONNECTED {
+            return .Err(.Corrupt)
+        }
+        let bf: BlockFilter = BlockFilter.new(mp)
+        bf.side = side
+        bf.priority = Priority.from_u8(pr)
+        bf.skip = (fl & 1u8) != 0u8
+        bf.keep_last = (fl & 2u8) != 0u8
+        bf.filter_item = fi
+        for _ci in 0u16..cn {
+            let .Some(cp) = rd_pos(raw, mut c) else { return .Err(.Truncated) }
+            let _ = BlockFilter.add_connected(mut bf, cp)
+        }
+        filters.insert(mp, move bf)
+    }
+
+    let .Some(next_seq) = rd_u64(raw, mut c) else { return .Err(.Truncated) }
+    let .Some(ch_n) = rd_u32(raw, mut c) else { return .Err(.Truncated) }
+    if ch_n.to_u64() > MAX_LINK_CHANNELS { return .Err(.Corrupt) }
+    let rc: RemoteConnections = RemoteConnections {
+        channels: Vec.with_capacity<LinkChannel>(ch_n.to_u64()),
+        next_seq: if next_seq == 0u64 { 1u64 } else { next_seq },
+    }
+    for _i in 0u32..ch_n {
+        let .Some(ihi) = rd_u64(raw, mut c) else { return .Err(.Truncated) }
+        let .Some(ilo) = rd_u64(raw, mut c) else { return .Err(.Truncated) }
+        let .Some(ohi) = rd_u64(raw, mut c) else { return .Err(.Truncated) }
+        let .Some(olo) = rd_u64(raw, mut c) else { return .Err(.Truncated) }
+        let .Some(pub_b) = rd_u8(raw, mut c) else { return .Err(.Truncated) }
+        let .Some(oname) = rd_str(raw, mut c, 64u64) else { return .Err(.Corrupt) }
+        let .Some(dname) = rd_str(raw, mut c, MAX_CHANNEL_NAME_BYTES) else { return .Err(.Corrupt) }
+        if pub_b > 1u8 || (ihi == 0u64 && ilo == 0u64) { return .Err(.Corrupt) }
+        rc.channels.push(LinkChannel {
+            id: Uuid128 { hi: ihi, lo: ilo },
+            owner: Uuid128 { hi: ohi, lo: olo },
+            owner_name: move oname,
+            display_name: move dname,
+            is_public: pub_b == 1u8,
+        })
+    }
+
+    if c.off != n { return .Err(.Corrupt) }
+
+    // Commit atomically.
+    w.components = move comps
+    w.nodes = move nodes
+    w.node_by_pos = move node_by_pos
+    w.terminals = move terminals
+    w.cabinets = move cabinets
+    w.block_filters = move filters
+    w.iface_owner = Map.new<Pos3, Pos3>()
+    w.conn_ifaces = Map.new<Pos3, Vec<Pos3>>()
+    w.remote = move rc
+    for i in 0u64..w.nodes.len() {
+        let p: Pos3 = w.nodes[i].pos
+        let k: BlockKind = w.nodes[i].kind
+        let f: u8 = w.nodes[i].facing
+        w.nodes[i].conn_mask = compute_cable_conn_mask(w, p, k, f, BlockKind.is_cable_connector(k))
+    }
+    w.topology_rev += 1u64
+    w.dirty = false
+    .Ok(())
+}

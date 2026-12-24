@@ -1,0 +1,960 @@
+namespace tomsstorage
+
+// Item catalog (VCAT v1), tag store (MTAG v1), crafting recipe book (MRC2 v2),
+// and vanilla blockstate / container / double-chest inspection helpers.
+
+priv const VCAT_MAGIC: u32 = 0x54414356u32
+priv const VCAT_VERSION: u16 = 1u16
+priv const VCAT_HEADER_BYTES: u64 = 16u64
+priv const VCAT_ENTRY_BYTES: u64 = 20u64
+priv const VCAT_KIND_ITEM: u8 = 0u8
+priv const VCAT_KIND_FLUID: u8 = 1u8
+
+priv const MTAG_MAGIC: u32 = 0x4741544Du32
+priv const MTAG_VERSION: u32 = 1u32
+priv const MTAG_HEADER_BYTES: u64 = 48u64
+priv const MTAG_DEF_BYTES: u64 = 16u64
+
+/// Metadata record for one registered item in `ItemCatalog`.
+pub struct CatalogItem {
+    /// Canonical `xxh64("ns:path", 0)` hash.
+    pub hash: u64
+    /// Full registry ID (`"ns:path"`).
+    pub id: str
+    /// Lowercase namespace (`"minecraft"`, `"toms_storage"`, etc.).
+    pub ns: str
+    /// Localized display name (or formatted path fallback).
+    pub display_name: str
+    /// Lowercase ASCII display name for fast search.
+    pub name_lower: str
+    /// Creative tab identifier (if any).
+    pub tab_id: str
+    /// Maximum stack size (`1..=99`, default `64`).
+    pub max_stack: i64
+    /// Maximum durability (`0` when unbreakable/non-damageable).
+    pub max_damage: u32
+    /// Deterministic catalog display index (used by `SortType.Type`).
+    pub order_idx: u32
+}
+
+/// Lookup table of registered vanilla and mod items.
+pub struct ItemCatalog {
+    /// Dense item entries in catalog order.
+    pub items: Vec<CatalogItem>
+    /// `item_hash -> index in items`.
+    pub by_hash: Map<u64, u32>
+    /// `fold_resource_id28(item_hash) -> item_hash` (for decoding folded `ResourceKey`s).
+    pub by_id28: Map<u32, u64>
+    /// Whether a host `VCAT` snapshot has been loaded.
+    pub vcat_loaded: bool
+}
+
+/// Creates a new `ItemCatalog` pre-seeded with `toms_storage`'s 22 items.
+pub fn ItemCatalog.new() -> ItemCatalog {
+    let c: ItemCatalog = ItemCatalog {
+        items: Vec.new<CatalogItem>(),
+        by_hash: Map.new<u64, u32>(),
+        by_id28: Map.new<u32, u64>(),
+        vcat_loaded: false,
+    }
+    ItemCatalog.seed_defaults(mut c)
+    c
+}
+
+/// Inserts or updates a single item entry in `c`.
+pub fn ItemCatalog.upsert(
+    mut c: ItemCatalog,
+    id: str,
+    display_name: str,
+    tab_id: str,
+    max_stack: i64,
+    max_damage: u32,
+) {
+    if id.is_empty() { return }
+    let h: u64 = prim.id_hash_full(id)
+    if h == 0u64 { return }
+    let ms: i64 = if max_stack < 1i64 { 64i64 } else if max_stack > 99i64 { 99i64 } else { max_stack }
+    let raw: [u8] = id
+    let ns: str = match content.split_content_id(raw) {
+        .Some((n, _p)) => ascii_lower(n),
+        .None => "minecraft",
+    }
+    let dname: str = if display_name.is_empty() { id.clone() } else { display_name.clone() }
+    let nlow: str = ascii_lower(dname)
+    let id28: u32 = fold_resource_id28(h)
+    if !c.by_id28.contains(id28) {
+        c.by_id28.insert(id28, h)
+    }
+    if c.by_hash.lookup(h) is .Some(idx) {
+        let iu: u64 = idx.to_u64()
+        let ord: u32 = c.items[iu].order_idx
+        c.items[iu] = CatalogItem {
+            hash: h,
+            id: id.clone(),
+            ns: move ns,
+            display_name: move dname,
+            name_lower: move nlow,
+            tab_id: tab_id.clone(),
+            max_stack: ms,
+            max_damage: max_damage,
+            order_idx: ord,
+        }
+    } else {
+        let idx: u32 = c.items.len().to_u32()
+        c.items.push(CatalogItem {
+            hash: h,
+            id: id.clone(),
+            ns: move ns,
+            display_name: move dname,
+            name_lower: move nlow,
+            tab_id: tab_id.clone(),
+            max_stack: ms,
+            max_damage: max_damage,
+            order_idx: idx,
+        })
+        c.by_hash.insert(h, idx)
+    }
+}
+
+priv fn ItemCatalog.seed_defaults(mut c: ItemCatalog) {
+    let tab: str = "toms_storage:tab"
+    ItemCatalog.upsert(mut c, "toms_storage:inventory_connector", "Inventory Connector", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:storage_terminal", "Storage Terminal", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:crafting_terminal", "Crafting Terminal", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:open_crate", "Open Crate", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:trim", "Inventory Trim", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:painted_trim", "Inventory Trim", "", 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:level_emitter", "Level Emitter", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:inventory_cable", "Inventory Cable", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:inventory_cable_framed", "Inventory Cable (Framed)", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:basic_inventory_hopper", "Basic Inventory Hopper", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:inventory_interface", "Inventory Interface", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:filing_cabinet", "Filing Cabinet", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:inventory_cable_connector", "Inventory Cable Connector", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:inventory_cable_connector_framed", "Inventory Cable Connector (Framed)", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:inventory_proxy", "Inventory Proxy", tab, 64i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:paint_kit", "Paint Kit", tab, 1i64, PAINT_KIT_DURABILITY)
+    ItemCatalog.upsert(mut c, "toms_storage:wireless_terminal", "Wireless Terminal", tab, 1i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:adv_wireless_terminal", "Advanced Wireless Terminal", tab, 1i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:item_filter", "Item Filter", tab, 1i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:polymorphic_item_filter", "Polymorphic Item Filter", tab, 1i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:tag_item_filter", "Tag Item Filter", tab, 1i64, 0u32)
+    ItemCatalog.upsert(mut c, "toms_storage:inventory_configurator", "Inventory Configurator", tab, 1i64, 0u32)
+}
+
+/// Loads a validated `VCAT` v1 binary snapshot into `c`, returning the number of item entries loaded.
+pub fn ItemCatalog.load_vcat(mut c: ItemCatalog, raw: [u8]) -> u32 {
+    let total: u64 = raw.len()
+    if total < VCAT_HEADER_BYTES { return 0u32 }
+    let magic: u32 = wire.get_u32_le(raw, 0u64)
+    let ver: u16 = wire.get_u16_le(raw, 4u64)
+    let flags: u16 = wire.get_u16_le(raw, 6u64)
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    let decl: u32 = wire.get_u32_le(raw, 12u64)
+    if magic != VCAT_MAGIC || ver != VCAT_VERSION || flags != 0u16 || decl.to_u64() != total {
+        return 0u32
+    }
+    if count.to_u64() > (total - VCAT_HEADER_BYTES) / VCAT_ENTRY_BYTES {
+        return 0u32
+    }
+    // Validate whole buffer before mutating.
+    let pos: u64 = VCAT_HEADER_BYTES
+    for _i in 0u32..count {
+        if total - pos < VCAT_ENTRY_BYTES { return 0u32 }
+        let kind: u8 = raw[pos]
+        if kind != VCAT_KIND_ITEM && kind != VCAT_KIND_FLUID { return 0u32 }
+        let id_len: u64 = wire.get_u16_le(raw, pos + 2u64).to_u64()
+        let name_len: u64 = wire.get_u16_le(raw, pos + 4u64).to_u64()
+        let tab_len: u64 = wire.get_u16_le(raw, pos + 6u64).to_u64()
+        let id_hash: u64 = wire.get_u64_le(raw, pos + 12u64)
+        if id_len == 0u64 || id_hash == 0u64 { return 0u32 }
+        pos += VCAT_ENTRY_BYTES
+        let slen: u64 = id_len + name_len + tab_len
+        if total - pos < slen { return 0u32 }
+        if !std.bytes.is_valid_utf8(raw[pos..pos + id_len]) { return 0u32 }
+        if !std.bytes.is_valid_utf8(raw[pos + id_len..pos + id_len + name_len]) { return 0u32 }
+        if !std.bytes.is_valid_utf8(raw[pos + id_len + name_len..pos + slen]) { return 0u32 }
+        pos += slen
+    }
+    if pos != total { return 0u32 }
+
+    let added: u32 = 0u32
+    pos = VCAT_HEADER_BYTES
+    for _i in 0u32..count {
+        let kind: u8 = raw[pos]
+        let max_stack: u8 = raw[pos + 1u64]
+        let id_len: u64 = wire.get_u16_le(raw, pos + 2u64).to_u64()
+        let name_len: u64 = wire.get_u16_le(raw, pos + 4u64).to_u64()
+        let tab_len: u64 = wire.get_u16_le(raw, pos + 6u64).to_u64()
+        let max_dmg: u32 = wire.get_u32_le(raw, pos + 8u64)
+        pos += VCAT_ENTRY_BYTES
+        if kind == VCAT_KIND_ITEM {
+            let id_s: str = std.text.from_utf8_slice(raw[pos..pos + id_len]) ?? ""
+            let nm_s: str = std.text.from_utf8_slice(raw[pos + id_len..pos + id_len + name_len]) ?? ""
+            let tb_s: str = std.text.from_utf8_slice(raw[pos + id_len + name_len..pos + id_len + name_len + tab_len]) ?? ""
+            let ms: i64 = if max_stack == 0u8 { 64i64 } else { max_stack.to_i64() }
+            ItemCatalog.upsert(mut c, id_s, nm_s, tb_s, ms, max_dmg)
+            added += 1u32
+        }
+        pos += id_len + name_len + tab_len
+    }
+    c.vcat_loaded = true
+    added
+}
+
+/// Returns the maximum stack size for `hash` (`64` when unknown).
+pub fn ItemCatalog.max_stack(c: ItemCatalog, hash: u64) -> i64 {
+    if hash == 0u64 { return 64i64 }
+    match c.by_hash.lookup(hash) {
+        .Some(idx) => c.items[idx.to_u64()].max_stack,
+        .None => 64i64,
+    }
+}
+
+/// Returns the registry ID string for `hash`, or `""` when unknown.
+pub fn ItemCatalog.id_of(c: ItemCatalog, hash: u64) -> str {
+    match c.by_hash.lookup(hash) {
+        .Some(idx) => c.items[idx.to_u64()].id.clone(),
+        .None => "",
+    }
+}
+
+/// Returns the display name for `hash`, or a short fallback string when unknown.
+pub fn ItemCatalog.name_of(c: ItemCatalog, hash: u64) -> str {
+    match c.by_hash.lookup(hash) {
+        .Some(idx) => c.items[idx.to_u64()].display_name.clone(),
+        .None => if hash == 0u64 { "Empty" } else { "Item #${hash}" },
+    }
+}
+
+/// Returns the lowercase display name for `hash`.
+pub fn ItemCatalog.name_lower_of(c: ItemCatalog, hash: u64) -> str {
+    match c.by_hash.lookup(hash) {
+        .Some(idx) => c.items[idx.to_u64()].name_lower.clone(),
+        .None => "",
+    }
+}
+
+/// Returns the lowercase namespace for `hash`.
+pub fn ItemCatalog.ns_of(c: ItemCatalog, hash: u64) -> str {
+    match c.by_hash.lookup(hash) {
+        .Some(idx) => c.items[idx.to_u64()].ns.clone(),
+        .None => "minecraft",
+    }
+}
+
+/// Returns the catalog sort order index for `hash` (`std.u32.MAX` when unknown).
+pub fn ItemCatalog.order_of(c: ItemCatalog, hash: u64) -> u32 {
+    match c.by_hash.lookup(hash) {
+        .Some(idx) => c.items[idx.to_u64()].order_idx,
+        .None => std.u32.MAX,
+    }
+}
+
+/// Resolves a `marrow.StackHandle` that may carry either a raw `xxh64` hash or a folded `id28` `ResourceKey`.
+pub fn ItemCatalog.stack_from_handle(c: ItemCatalog, h: marrow.StackHandle) -> ItemStack {
+    if h.key.bits == 0u64 || h.amount <= 0i64 {
+        return ItemStack.empty()
+    }
+    if c.by_hash.contains(h.key.bits) {
+        return ItemStack.new(h.key.bits, (h.aux_val & 0xFFFF_FFFFu64).to_u32(), h.amount)
+    }
+    if resource.key_kind_raw(h.key) == 0u8 {
+        let id28: u32 = resource.key_id(h.key)
+        if c.by_id28.lookup(id28) is .Some(full_h) {
+            let m_aux: u32 = (h.aux_val & 0xFFFF_FFFFu64).to_u32()
+            let m_key: u32 = resource.key_meta_hash(h.key)
+            let meta: u32 = if m_aux != 0u32 { m_aux } else { m_key }
+            return ItemStack.new(full_h, meta, h.amount)
+        }
+    }
+    ItemStack.from_handle(h)
+}
+
+/// Tag membership store loaded from `MTAG` v1, paired with a known tag-name table.
+///
+/// Note (GAP-06): `MTAG` v1 only exports `xxh64` tag hashes without tag ID strings.
+/// `known_names` stores tag names added by callers or future `Data.tag_ids` / `MTAG` v2.
+pub struct TagIndex {
+    /// Compiled CSR tag membership store (block + item tags).
+    pub store: craft.TagStore
+    /// Known `tag_hash -> "ns:path"` names (populated for mod tags and tests; full list awaits GAP-06).
+    pub names: Map<u64, str>
+    /// Whether host `MTAG` v1 has been loaded.
+    pub loaded: bool
+}
+
+/// Creates an empty `TagIndex` seeded with `toms_storage`'s own tag names.
+pub fn TagIndex.new() -> TagIndex {
+    let ti: TagIndex = TagIndex {
+        store: craft.TagStore.new(),
+        names: Map.new<u64, str>(),
+        loaded: false,
+    }
+    TagIndex.register_name(mut ti, "toms_storage:trims")
+    TagIndex.register_name(mut ti, "toms_storage:remote_activate")
+    TagIndex.register_name(mut ti, "toms_storage:inventory_connector_skip")
+    TagIndex.register_name(mut ti, "toms_storage:inventory_configurator_skip")
+    ti
+}
+
+/// Registers a known tag ID string (`"ns:path"`).
+pub fn TagIndex.register_name(mut ti: TagIndex, tag_id: str) {
+    if tag_id.is_empty() || !is_valid_mc_id(tag_id) { return }
+    let h: u64 = prim.id_hash_full(tag_id)
+    if !ti.names.contains(h) {
+        ti.names.insert(h, tag_id.clone())
+    }
+}
+
+/// Loads block and item tag entries from an `MTAG` v1 blob.
+pub fn TagIndex.load_mtag(mut ti: TagIndex, raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n < MTAG_HEADER_BYTES { return false }
+    if wire.get_u32_le(raw, 0u64) != MTAG_MAGIC || wire.get_u32_le(raw, 4u64) != MTAG_VERSION {
+        return false
+    }
+    let tag_n: u64 = wire.get_u32_le(raw, 8u64).to_u64()
+    let mem_n: u64 = wire.get_u32_le(raw, 12u64).to_u64()
+    let avail: u64 = n - MTAG_HEADER_BYTES
+    if tag_n > avail / MTAG_DEF_BYTES { return false }
+    let defs_bytes: u64 = tag_n * MTAG_DEF_BYTES
+    if mem_n > (avail - defs_bytes) / 8u64 { return false }
+    let mem_base: u64 = MTAG_HEADER_BYTES + defs_bytes
+    let start: u64 = wire.get_u32_le(raw, 16u64).to_u64()
+    let end_raw: u64 = wire.get_u32_le(raw, 28u64).to_u64()
+    let end: u64 = if end_raw <= tag_n { end_raw } else { tag_n }
+    if start > end { return false }
+    let i: u64 = start
+    while i < end {
+        let off: u64 = MTAG_HEADER_BYTES + i * MTAG_DEF_BYTES
+        let thash: u64 = wire.get_u64_le(raw, off)
+        let m_off: u64 = wire.get_u32_le(raw, off + 8u64).to_u64()
+        let m_len: u64 = wire.get_u32_le(raw, off + 12u64).to_u64()
+        if m_off > mem_n || m_len > mem_n - m_off { return false }
+        craft.TagStore.add_tag(mut ti.store, thash)
+        for mi in 0u64..m_len {
+            let member: u64 = wire.get_u64_le(raw, mem_base + (m_off + mi) * 8u64)
+            craft.TagStore.add_member(mut ti.store, thash, member)
+        }
+        i += 1u64
+    }
+    craft.TagStore.build(mut ti.store)
+    ti.loaded = true
+    true
+}
+
+/// Checks whether `item_hash` belongs to `tag_hash`.
+pub fn TagIndex.has_hash(ti: TagIndex, tag_hash: u64, item_hash: u64) -> bool {
+    if tag_hash == 0u64 || item_hash == 0u64 { return false }
+    craft.TagStore.has(ti.store, tag_hash, item_hash)
+}
+
+/// Checks whether `item_hash` belongs to named tag `tag_id` (`"ns:path"`).
+pub fn TagIndex.has_name(ti: TagIndex, tag_id: str, item_hash: u64) -> bool {
+    if tag_id.is_empty() || item_hash == 0u64 { return false }
+    TagIndex.has_hash(ti, prim.id_hash_full(tag_id), item_hash)
+}
+
+/// Collects all known `"ns:path"` tag names containing `item_hash`.
+pub fn TagIndex.known_tags_of(ti: TagIndex, item_hash: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if item_hash == 0u64 { return out }
+    let hashes: Vec<u64> = Vec.new<u64>()
+    let _n: u32 = craft.TagStore.tags_of_key(ti.store, item_hash, mut hashes)
+    for i in 0u64..hashes.len() {
+        if ti.names.lookup(hashes[i]) is .Some(nm) {
+            out.push(move nm)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// One crafting-slot ingredient inside a `CraftRecipe`.
+pub struct CraftSlot {
+    /// Accepted concrete item hashes (OR-list; empty if tag-only or empty slot).
+    pub items: Vec<u64>
+    /// Optional tag hash (`0` when unset).
+    pub tag_hash: u64
+    /// Optional remainder item hash left behind after crafting (`0` when none).
+    pub remainder: u64
+}
+
+/// Returns an empty `CraftSlot`.
+pub fn CraftSlot.empty() -> CraftSlot {
+    CraftSlot { items: Vec.new<u64>(), tag_hash: 0u64, remainder: 0u64 }
+}
+
+/// Returns `true` when `s` represents an empty crafting cell.
+pub fn CraftSlot.is_empty(s: CraftSlot) -> bool {
+    s.items.is_empty() && s.tag_hash == 0u64
+}
+
+/// Returns `true` when `item_hash` satisfies `s`.
+pub fn CraftSlot.matches(s: CraftSlot, item_hash: u64, tags: TagIndex) -> bool {
+    if CraftSlot.is_empty(s) {
+        return item_hash == 0u64
+    }
+    if item_hash == 0u64 {
+        return false
+    }
+    for i in 0u64..s.items.len() {
+        if s.items[i] == item_hash { return true }
+    }
+    if s.tag_hash != 0u64 && TagIndex.has_hash(tags, s.tag_hash, item_hash) {
+        return true
+    }
+    false
+}
+
+/// One shaped or shapeless 3x3 crafting recipe.
+pub struct CraftRecipe {
+    /// Recipe ID from `MRC2` (matches `JeiTransferC2sV2.recipe_id`).
+    pub id: u32
+    /// `true` for shaped, `false` for shapeless.
+    pub shaped: bool
+    /// Pattern width (`1..=3`) for shaped recipes; `0` for shapeless.
+    pub width: u8
+    /// Pattern height (`1..=3`) for shaped recipes; `0` for shapeless.
+    pub height: u8
+    /// Row-major `width * height` slots (shaped) or `1..=9` required ingredients (shapeless).
+    pub slots: Vec<CraftSlot>
+    /// Output item hash.
+    pub out_hash: u64
+    /// Output count (`>= 1`).
+    pub out_count: i64
+}
+
+/// Result of matching a 3x3 crafting grid.
+@derive(Copy, Eq)
+pub struct CraftMatch {
+    /// Index into `RecipeBook.recipes`.
+    pub recipe_idx: u32
+    /// Output stack produced by one craft.
+    pub output: ItemStack
+    /// Per-grid-slot (`0..9`) remainder item hash (`0` when none).
+    pub remainders: [u64; 9]
+}
+
+/// In-memory 3x3 crafting recipe book populated from `MRC2` v2.
+pub struct RecipeBook {
+    /// Loaded shaped and shapeless crafting recipes.
+    pub recipes: Vec<CraftRecipe>
+    /// `recipe_id -> index in recipes`.
+    pub by_id: Map<u32, u32>
+    /// Whether host vanilla `MRC2` has been loaded.
+    pub vanilla_loaded: bool
+    /// Whether `.clot` section 11 `MRC2` has been loaded.
+    pub clot_loaded: bool
+}
+
+/// Creates an empty `RecipeBook`.
+pub fn RecipeBook.new() -> RecipeBook {
+    RecipeBook {
+        recipes: Vec.new<CraftRecipe>(),
+        by_id: Map.new<u32, u32>(),
+        vanilla_loaded: false,
+        clot_loaded: false,
+    }
+}
+
+/// Adds a recipe to `rb` (deduplicating by `id` when non-zero).
+pub fn RecipeBook.add(mut rb: RecipeBook, move r: CraftRecipe) {
+    if r.out_hash == 0u64 || r.out_count <= 0i64 || r.slots.is_empty() || r.slots.len() > 9u64 {
+        return
+    }
+    if r.id != 0u32 && rb.by_id.contains(r.id) {
+        return
+    }
+    let idx: u32 = rb.recipes.len().to_u32()
+    let rid: u32 = r.id
+    rb.recipes.push(move r)
+    if rid != 0u32 {
+        rb.by_id.insert(rid, idx)
+    }
+}
+
+/// Returns the standard vanilla crafting remainder item hash for `item_hash` (for example
+/// `water_bucket -> bucket`), used when `MRC2` leaves `remaining_item == 0` (see GAP-10).
+pub fn default_crafting_remainder(item_hash: u64) -> u64 {
+    if item_hash == mc_hash("water_bucket")
+        || item_hash == mc_hash("lava_bucket")
+        || item_hash == mc_hash("milk_bucket")
+        || item_hash == mc_hash("powder_snow_bucket")
+    {
+        mc_hash("bucket")
+    } else if item_hash == mc_hash("honey_bottle") || item_hash == mc_hash("dragon_breath") {
+        mc_hash("glass_bottle")
+    } else {
+        0u64
+    }
+}
+
+/// Loads shaped and shapeless crafting recipes from an `MRC2` v2 blob (full or compact).
+pub fn RecipeBook.load_mrcp(mut rb: RecipeBook, raw: [u8]) -> u32 {
+    let .Ok { value: view } = craft.MrcpView.open_any(raw) else {
+        return 0u32
+    }
+    let rc: u32 = craft.MrcpView.recipe_count(view)
+    let added: u32 = 0u32
+    for ri in 0u32..rc {
+        let .Some(rec) = craft.MrcpView.recipe_at(view, raw, ri) else { continue }
+        if rec.recipe_type != craft.MRCP_TYPE_SHAPED && rec.recipe_type != craft.MRCP_TYPE_SHAPELESS {
+            continue
+        }
+        if rec.out_len == 0u16 || rec.in_len == 0u16 { continue }
+        let .Some(out0) = craft.MrcpView.output_at(view, raw, rec.out_off) else { continue }
+        if out0.key == 0u64 || out0.count <= 0i64 { continue }
+
+        if rec.recipe_type == craft.MRCP_TYPE_SHAPED {
+            let .Some(pat) = craft.MrcpView.recipe_pattern(view, raw, ri) else { continue }
+            if pat.grid_w == 0u8 || pat.grid_w > 3u8 || pat.grid_h == 0u8 || pat.grid_h > 3u8 {
+                continue
+            }
+            let total_cells: u64 = pat.grid_w.to_u64() * pat.grid_h.to_u64()
+            let slots: Vec<CraftSlot> = Vec.with_capacity<CraftSlot>(total_cells)
+            for ci in 0u64..total_cells {
+                let cs: CraftSlot = CraftSlot.empty()
+                let cell_k: u64 = pat.cells[ci]
+                let is_tag: bool = (pat.is_tag_mask & (1u16 << ci.to_u16())) != 0u16
+                if cell_k != 0u64 {
+                    if is_tag {
+                        cs.tag_hash = cell_k
+                    } else {
+                        cs.items.push(cell_k)
+                    }
+                }
+                slots.push(move cs)
+            }
+            // Merge any alternative ingredient entries carrying explicit slot_idx (0..total_cells)
+            // and capture `remaining_item`.
+            for ii in 0u32..rec.in_len.to_u32() {
+                let .Some(ing) = craft.MrcpView.ingredient_at(view, raw, rec.in_off + ii) else { continue }
+                let si: u64 = ing.slot_idx.to_u64()
+                if si < total_cells {
+                    if ing.is_tag && slots[si].tag_hash == 0u64 {
+                        slots[si].tag_hash = ing.key_or_tag
+                    } else if !ing.is_tag && ing.key_or_tag != 0u64 && !slots[si].items.contains(ing.key_or_tag) {
+                        slots[si].items.push(ing.key_or_tag)
+                    }
+                    if ing.remaining_item != 0u64 && slots[si].remainder == 0u64 {
+                        slots[si].remainder = ing.remaining_item
+                    }
+                }
+            }
+            let before: u64 = rb.recipes.len()
+            RecipeBook.add(mut rb, CraftRecipe {
+                id: rec.id,
+                shaped: true,
+                width: pat.grid_w,
+                height: pat.grid_h,
+                slots: move slots,
+                out_hash: out0.key,
+                out_count: out0.count,
+            })
+            if rb.recipes.len() > before { added += 1u32 }
+        } else {
+            // Shapeless: group ingredients sharing an explicit slot_idx, or append when MRCP_SLOT_ANY.
+            let slots: Vec<CraftSlot> = Vec.new<CraftSlot>()
+            let slot_ids: Vec<u8> = Vec.new<u8>()
+            let bad: bool = false
+            for ii in 0u32..rec.in_len.to_u32() {
+                let .Some(ing) = craft.MrcpView.ingredient_at(view, raw, rec.in_off + ii) else { continue }
+                if ing.key_or_tag == 0u64 { continue }
+                let target: Option<u64> = .None
+                if ing.slot_idx != craft.MRCP_SLOT_ANY {
+                    for k in 0u64..slot_ids.len() {
+                        if slot_ids[k] == ing.slot_idx {
+                            target = .Some(k)
+                            break
+                        }
+                    }
+                }
+                if target is .Some(ti) {
+                    if ing.is_tag && slots[ti].tag_hash == 0u64 {
+                        slots[ti].tag_hash = ing.key_or_tag
+                    } else if !ing.is_tag && !slots[ti].items.contains(ing.key_or_tag) {
+                        slots[ti].items.push(ing.key_or_tag)
+                    }
+                    if ing.remaining_item != 0u64 && slots[ti].remainder == 0u64 {
+                        slots[ti].remainder = ing.remaining_item
+                    }
+                } else {
+                    let reps: i64 = if ing.count <= 0i64 { 1i64 } else { ing.count }
+                    if reps > 9i64 || slots.len() + reps.to_u64() > 9u64 {
+                        bad = true
+                        break
+                    }
+                    for _r in 0i64..reps {
+                        let cs: CraftSlot = CraftSlot.empty()
+                        if ing.is_tag { cs.tag_hash = ing.key_or_tag } else { cs.items.push(ing.key_or_tag) }
+                        cs.remainder = ing.remaining_item
+                        slots.push(move cs)
+                        slot_ids.push(ing.slot_idx)
+                    }
+                }
+            }
+            if !bad && !slots.is_empty() && slots.len() <= 9u64 {
+                let before: u64 = rb.recipes.len()
+                RecipeBook.add(mut rb, CraftRecipe {
+                    id: rec.id,
+                    shaped: false,
+                    width: 0u8,
+                    height: 0u8,
+                    slots: move slots,
+                    out_hash: out0.key,
+                    out_count: out0.count,
+                })
+                if rb.recipes.len() > before { added += 1u32 }
+            }
+        }
+    }
+    added
+}
+
+priv fn match_shaped_at(
+    r: CraftRecipe,
+    grid: [ItemStack; 9],
+    min_x: u64,
+    min_y: u64,
+    mirror: bool,
+    tags: TagIndex,
+    mut rems: [u64; 9],
+) -> bool {
+    let w: u64 = r.width.to_u64()
+    let h: u64 = r.height.to_u64()
+    for i in 0u64..9u64 { rems[i] = 0u64 }
+    for gy in 0u64..3u64 {
+        for gx in 0u64..3u64 {
+            let gi: u64 = gy * 3u64 + gx
+            let gh: u64 = if ItemStack.is_empty(grid[gi]) { 0u64 } else { grid[gi].key.hash }
+            if gx >= min_x && gx < min_x + w && gy >= min_y && gy < min_y + h {
+                let rx: u64 = gx - min_x
+                let px: u64 = if mirror { w - 1u64 - rx } else { rx }
+                let py: u64 = gy - min_y
+                let si: u64 = py * w + px
+                if !CraftSlot.matches(r.slots[si], gh, tags) {
+                    return false
+                }
+                if gh != 0u64 {
+                    let rem: u64 = if r.slots[si].remainder != 0u64 { r.slots[si].remainder } else { default_crafting_remainder(gh) }
+                    rems[gi] = rem
+                }
+            } else if gh != 0u64 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn match_shapeless_dfs(
+    r: CraftRecipe,
+    items: [u64; 9],
+    grid_idxs: [u64; 9],
+    n: u64,
+    step: u64,
+    used_mask: u16,
+    tags: TagIndex,
+    mut rems: [u64; 9],
+) -> bool {
+    if step == n { return true }
+    for si in 0u64..n {
+        let bit: u16 = 1u16 << si.to_u16()
+        if (used_mask & bit) != 0u16 { continue }
+        if CraftSlot.matches(r.slots[si], items[step], tags) {
+            if match_shapeless_dfs(r, items, grid_idxs, n, step + 1u64, used_mask | bit, tags, mut rems) {
+                let gi: u64 = grid_idxs[step]
+                let rem: u64 = if r.slots[si].remainder != 0u64 { r.slots[si].remainder } else { default_crafting_remainder(items[step]) }
+                rems[gi] = rem
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Matches a 3x3 crafting grid against `rb` (shaped first with horizontal mirror, then shapeless).
+pub fn RecipeBook.match_grid(rb: RecipeBook, grid: [ItemStack; 9], tags: TagIndex) -> Option<CraftMatch> {
+    let min_x: u64 = 3u64
+    let min_y: u64 = 3u64
+    let max_x: u64 = 0u64
+    let max_y: u64 = 0u64
+    let non_empty: u64 = 0u64
+    let items: [u64; 9] = [0u64; 9]
+    let gidxs: [u64; 9] = [0u64; 9]
+    for gy in 0u64..3u64 {
+        for gx in 0u64..3u64 {
+            let gi: u64 = gy * 3u64 + gx
+            if !ItemStack.is_empty(grid[gi]) {
+                if grid[gi].key.meta_id == META_ID_INVALID { return .None }
+                if gx < min_x { min_x = gx }
+                if gy < min_y { min_y = gy }
+                if gx > max_x { max_x = gx }
+                if gy > max_y { max_y = gy }
+                items[non_empty] = grid[gi].key.hash
+                gidxs[non_empty] = gi
+                non_empty += 1u64
+            }
+        }
+    }
+    if non_empty == 0u64 { return .None }
+    let bw: u64 = max_x - min_x + 1u64
+    let bh: u64 = max_y - min_y + 1u64
+    let rems: [u64; 9] = [0u64; 9]
+    for i in 0u64..rb.recipes.len() {
+        if rb.recipes[i].shaped {
+            if rb.recipes[i].width.to_u64() == bw && rb.recipes[i].height.to_u64() == bh {
+                if match_shaped_at(rb.recipes[i], grid, min_x, min_y, false, tags, mut rems)
+                    || (bw > 1u64 && match_shaped_at(rb.recipes[i], grid, min_x, min_y, true, tags, mut rems))
+                {
+                    return .Some(CraftMatch {
+                        recipe_idx: i.to_u32(),
+                        output: ItemStack.new(rb.recipes[i].out_hash, 0u32, rb.recipes[i].out_count),
+                        remainders: rems,
+                    })
+                }
+            }
+        } else if rb.recipes[i].slots.len() == non_empty {
+            for k in 0u64..9u64 { rems[k] = 0u64 }
+            if match_shapeless_dfs(rb.recipes[i], items, gidxs, non_empty, 0u64, 0u16, tags, mut rems) {
+                return .Some(CraftMatch {
+                    recipe_idx: i.to_u32(),
+                    output: ItemStack.new(rb.recipes[i].out_hash, 0u32, rb.recipes[i].out_count),
+                    remainders: rems,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts `"ns:path"` from a blockstate string like `"minecraft:chest[facing=north,type=left]"`.
+pub fn parse_block_state_id(state_name: str) -> str {
+    let raw: [u8] = state_name
+    let i: u64 = 0u64
+    while i < raw.len() && raw[i] != '[' {
+        i += 1u64
+    }
+    std.text.from_utf8_slice(raw[0u64..i]) ?? ""
+}
+
+/// Extracts a property value from `"ns:path[k1=v1,k2=v2]"`, returning `""` if absent.
+pub fn parse_block_state_prop(state_name: str, key: str) -> str {
+    let raw: [u8] = state_name
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n && raw[i] != '[' { i += 1u64 }
+    if i >= n { return "" }
+    i += 1u64
+    let kb: [u8] = key
+    while i < n && raw[i] != ']' {
+        let k0: u64 = i
+        while i < n && raw[i] != '=' && raw[i] != ',' && raw[i] != ']' { i += 1u64 }
+        let k1: u64 = i
+        if i < n && raw[i] == '=' {
+            i += 1u64
+            let v0: u64 = i
+            while i < n && raw[i] != ',' && raw[i] != ']' { i += 1u64 }
+            let v1: u64 = i
+            if k1 - k0 == kb.len() {
+                let eq: bool = true
+                for j in 0u64..kb.len() {
+                    if raw[k0 + j] != kb[j] {
+                        eq = false
+                        break
+                    }
+                }
+                if eq {
+                    return std.text.from_utf8_slice(raw[v0..v1]) ?? ""
+                }
+            }
+        }
+        if i < n && raw[i] == ',' { i += 1u64 }
+    }
+    ""
+}
+
+/// Metadata describing a vanilla Minecraft container blockstate.
+@derive(Copy, Eq)
+pub struct VanillaContainerInfo {
+    /// True when the block is a vanilla `Container` / `WorldlyContainerHolder`.
+    pub is_container: bool
+    /// Number of slots (`54` for a double chest, `27` for single chest/barrel/shulker, etc.).
+    pub slot_count: u16
+    /// True when the container implements `WorldlyContainer` (sided face slots).
+    pub sided: bool
+    /// True when the block is a shulker box (cannot contain another shulker box).
+    pub is_shulker: bool
+    /// True when the block is a `ChestBlock` (supports `type=left/right` double chests).
+    pub is_chest: bool
+}
+
+/// Returns `true` when `block_id` is a vanilla `ChestBlock` (wood, trapped, or copper chest variants).
+pub fn is_vanilla_chest_id(block_id: str) -> bool {
+    block_id == "minecraft:chest"
+        || block_id == "minecraft:trapped_chest"
+        || block_id == "minecraft:copper_chest"
+        || block_id == "minecraft:exposed_copper_chest"
+        || block_id == "minecraft:weathered_copper_chest"
+        || block_id == "minecraft:oxidized_copper_chest"
+        || block_id == "minecraft:waxed_copper_chest"
+        || block_id == "minecraft:waxed_exposed_copper_chest"
+        || block_id == "minecraft:waxed_weathered_copper_chest"
+        || block_id == "minecraft:waxed_oxidized_copper_chest"
+}
+
+/// Returns `true` when `id` is any vanilla shulker box block/item ID.
+pub fn is_shulker_box_id(id: str) -> bool {
+    id == "minecraft:shulker_box" || (id.starts_with("minecraft:") && id.ends_with("_shulker_box"))
+}
+
+/// Classifies a vanilla blockstate name into `VanillaContainerInfo`.
+///
+/// Note (GAP-01): exists because `WorldRead` does not yet expose `port_slot_count` / `port_info`
+/// to distinguish empty containers from non-containers or read exact slot counts generically.
+pub fn vanilla_container_info(state_name: str, face: u8) -> VanillaContainerInfo {
+    let id: str = parse_block_state_id(state_name)
+    if is_vanilla_chest_id(id) {
+        let ty: str = parse_block_state_prop(state_name, "type")
+        let sc: u16 = if ty == "left" || ty == "right" { 54u16 } else { 27u16 }
+        return VanillaContainerInfo { is_container: true, slot_count: sc, sided: false, is_shulker: false, is_chest: true }
+    }
+    if id == "minecraft:barrel" {
+        return VanillaContainerInfo { is_container: true, slot_count: 27u16, sided: false, is_shulker: false, is_chest: false }
+    }
+    if is_shulker_box_id(id) {
+        return VanillaContainerInfo { is_container: true, slot_count: 27u16, sided: true, is_shulker: true, is_chest: false }
+    }
+    if id == "minecraft:dispenser" || id == "minecraft:dropper" || id == "minecraft:crafter" {
+        return VanillaContainerInfo { is_container: true, slot_count: 9u16, sided: false, is_shulker: false, is_chest: false }
+    }
+    if id == "minecraft:hopper" {
+        return VanillaContainerInfo { is_container: true, slot_count: 5u16, sided: false, is_shulker: false, is_chest: false }
+    }
+    if id == "minecraft:furnace" || id == "minecraft:blast_furnace" || id == "minecraft:smoker" {
+        // WorldlyContainer: UP -> [0] (1), DOWN -> [2, 1] (2), sides -> [1] (1).
+        let sc: u16 = if face == FACE_DOWN { 2u16 } else { 1u16 }
+        return VanillaContainerInfo { is_container: true, slot_count: sc, sided: true, is_shulker: false, is_chest: false }
+    }
+    if id == "minecraft:brewing_stand" {
+        let sc: u16 = if face == FACE_UP { 1u16 } else if face == FACE_DOWN { 4u16 } else { 4u16 }
+        return VanillaContainerInfo { is_container: true, slot_count: sc, sided: true, is_shulker: false, is_chest: false }
+    }
+    if id == "minecraft:chiseled_bookshelf" {
+        return VanillaContainerInfo { is_container: true, slot_count: 6u16, sided: false, is_shulker: false, is_chest: false }
+    }
+    if id == "minecraft:decorated_pot" || id == "minecraft:jukebox" || id == "minecraft:composter" {
+        let sided: bool = id == "minecraft:composter"
+        return VanillaContainerInfo { is_container: true, slot_count: 1u16, sided: sided, is_shulker: false, is_chest: false }
+    }
+    VanillaContainerInfo { is_container: false, slot_count: 0u16, sided: false, is_shulker: false, is_chest: false }
+}
+
+priv fn dir_cw(f: u8) -> u8 {
+    match f {
+        2u8 => FACE_EAST,
+        5u8 => FACE_SOUTH,
+        3u8 => FACE_WEST,
+        4u8 => FACE_NORTH,
+        _ => f,
+    }
+}
+
+priv fn dir_ccw(f: u8) -> u8 {
+    match f {
+        2u8 => FACE_WEST,
+        4u8 => FACE_SOUTH,
+        3u8 => FACE_EAST,
+        5u8 => FACE_NORTH,
+        _ => f,
+    }
+}
+
+/// Computes the expected partner position for a double-chest half matching
+/// `ChestBlock.getConnectedDirection(state)`. Returns `.None` for single chests or non-chests.
+pub fn double_chest_partner_pos(pos: Pos3, state_name: str) -> Option<Pos3> {
+    let id: str = parse_block_state_id(state_name)
+    if !is_vanilla_chest_id(id) { return .None }
+    let ty: str = parse_block_state_prop(state_name, "type")
+    if ty != "left" && ty != "right" { return .None }
+    let .Some(facing) = face_from_name(parse_block_state_prop(state_name, "facing")) else {
+        return .None
+    }
+    if facing < 2u8 || facing > 5u8 { return .None }
+    let conn_dir: u8 = if ty == "left" { dir_cw(facing) } else { dir_ccw(facing) }
+    .Some(Pos3.step(pos, conn_dir))
+}
+
+/// Verifies that two chest blockstates actually form a matching double-chest pair
+/// (same block ID, same `facing`, opposite `left`/`right` `type`).
+pub fn is_matching_double_chest_pair(state_a: str, state_b: str) -> bool {
+    let id_a: str = parse_block_state_id(state_a)
+    let id_b: str = parse_block_state_id(state_b)
+    if id_a != id_b || !is_vanilla_chest_id(id_a) { return false }
+    let fa: str = parse_block_state_prop(state_a, "facing")
+    let fb: str = parse_block_state_prop(state_b, "facing")
+    if fa.is_empty() || fa != fb { return false }
+    let ta: str = parse_block_state_prop(state_a, "type")
+    let tb: str = parse_block_state_prop(state_b, "type")
+    (ta == "left" && tb == "right") || (ta == "right" && tb == "left")
+}
+
+/// Returns the lexicographically smaller `Pos3` of a double-chest pair as its canonical root.
+@budget(max_heap_allocs: 0)
+pub fn canonical_pair_pos(a: Pos3, b: Pos3) -> Pos3 {
+    if a.x < b.x { return a }
+    if b.x < a.x { return b }
+    if a.y < b.y { return a }
+    if b.y < a.y { return b }
+    if a.z <= b.z { a } else { b }
+}
+
+/// Returns `true` when `item_hash` is a vanilla axe (for `IPaintable.tryScrape`).
+pub fn is_axe_item(item_hash: u64, tags: TagIndex) -> bool {
+    if item_hash == 0u64 { return false }
+    if TagIndex.has_name(tags, "minecraft:axes", item_hash) { return true }
+    item_hash == mc_hash("wooden_axe")
+        || item_hash == mc_hash("stone_axe")
+        || item_hash == mc_hash("copper_axe")
+        || item_hash == mc_hash("iron_axe")
+        || item_hash == mc_hash("golden_axe")
+        || item_hash == mc_hash("diamond_axe")
+        || item_hash == mc_hash("netherite_axe")
+}
+
+/// Returns `true` when `block_id` is in `toms_storage:inventory_configurator_skip`.
+pub fn is_configurator_skip_id(block_id: str, tags: TagIndex) -> bool {
+    if block_id == "toms_storage:basic_inventory_hopper"
+        || block_id == "toms_storage:painted_trim"
+        || block_id == "toms_storage:storage_terminal"
+        || block_id == "toms_storage:crafting_terminal"
+        || block_id == "minecraft:beacon"
+        || block_id == "minecraft:ender_chest"
+        || block_id == "minecraft:moving_piston"
+        || block_id == "minecraft:comparator"
+    {
+        return true
+    }
+    TagIndex.has_name(tags, "toms_storage:inventory_configurator_skip", prim.id_hash_full(block_id))
+}
+
+/// Returns `true` when `block_id` is in `toms_storage:inventory_connector_skip`.
+pub fn is_connector_skip_id(block_id: str, tags: TagIndex) -> bool {
+    if block_id == "toms_storage:inventory_connector" { return true }
+    TagIndex.has_name(tags, "toms_storage:inventory_connector_skip", prim.id_hash_full(block_id))
+}
+
+/// Returns `true` when `block_id` is a valid beacon pyramid base block (`#minecraft:beacon_base_blocks`).
+pub fn is_beacon_base_id(block_id: str, tags: TagIndex) -> bool {
+    if block_id == "minecraft:iron_block"
+        || block_id == "minecraft:gold_block"
+        || block_id == "minecraft:diamond_block"
+        || block_id == "minecraft:emerald_block"
+        || block_id == "minecraft:netherite_block"
+    {
+        return true
+    }
+    TagIndex.has_name(tags, "minecraft:beacon_base_blocks", prim.id_hash_full(block_id))
+}

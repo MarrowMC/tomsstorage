@@ -1,0 +1,379 @@
+namespace tomsstorage
+
+// Canonical MCP1 data-component codecs for all 5 upstream `DataComponentType`s,
+// stored in the Blood-owned `meta_id` range (`0x8000_0000..=0xFFFF_FFFE`) and
+// wrapped via `component.wrap_host_custom_data_mcp1` when pushed to `mc264`.
+
+/// Component key: painted `BlockState` string (`toms_storage:paint_state`).
+pub const COMP_PAINT_STATE: str = "toms_storage:paint_state"
+/// Component key: bound terminal `Pos3` (`toms_storage:bound_pos`).
+pub const COMP_BOUND_POS: str = "toms_storage:bound_pos"
+/// Component key: 9-slot simple item filter (`toms_storage:simple_item_filter`).
+pub const COMP_SIMPLE_FILTER: str = "toms_storage:simple_item_filter"
+/// Component key: tag item filter (`toms_storage:tag_filter`).
+pub const COMP_TAG_FILTER: str = "toms_storage:tag_filter"
+/// Component key: Inventory Configurator state (`toms_storage:configurator`).
+pub const COMP_CONFIGURATOR: str = "toms_storage:configurator"
+/// Component key: Paint Kit damage counter tracked alongside `paint_state` (0..=100).
+pub const COMP_PAINT_DAMAGE: str = "toms_storage:paint_damage"
+
+priv const MAX_PAINT_STATE_BYTES: u64 = 256u64
+
+/// Decoded `toms_storage:simple_item_filter` data (9 phantom slots).
+@derive(Copy, Eq)
+pub struct SimpleFilterData {
+    /// 9 phantom item keys (`ItemKey.empty()` when unset).
+    pub slots: [ItemKey; 9]
+    /// When `true`, require exact `meta_id` equality.
+    pub match_comp: bool
+    /// When `true`, allow matching items; when `false`, deny matching items.
+    pub allow_list: bool
+}
+
+/// Returns a default empty `SimpleFilterData` (deny-list, ignore components, matching upstream).
+@budget(max_heap_allocs: 0)
+pub fn SimpleFilterData.empty() -> SimpleFilterData {
+    SimpleFilterData {
+        slots: [ItemKey.empty(); 9],
+        match_comp: false,
+        allow_list: false,
+    }
+}
+
+/// Decoded `toms_storage:tag_filter` data.
+pub struct TagFilterData {
+    /// Ordered unique `ns:path` item tag IDs (capped at `MAX_TAG_FILTER_TAGS`).
+    pub tags: Vec<str>
+    /// When `true`, allow matching items; when `false`, deny matching items.
+    pub allow_list: bool
+}
+
+/// Returns a default empty `TagFilterData` (deny-list, matching upstream).
+pub fn TagFilterData.empty() -> TagFilterData {
+    TagFilterData { tags: Vec.new<str>(), allow_list: false }
+}
+
+/// Clones a `TagFilterData`.
+pub fn TagFilterData.clone_data(d: TagFilterData) -> TagFilterData {
+    let out: Vec<str> = Vec.with_capacity<str>(d.tags.len())
+    for i in 0u64..d.tags.len() {
+        out.push(d.tags[i].clone())
+    }
+    TagFilterData { tags: move out, allow_list: d.allow_list }
+}
+
+/// Decoded `toms_storage:configurator` data.
+pub struct ConfiguratorData {
+    /// Bound main block position when `is_bound` is `true`.
+    pub bound: Pos3
+    /// Whether the configurator is currently bound to a block.
+    pub is_bound: bool
+    /// Whether single/mass multiblock selection mode is active.
+    pub selecting: bool
+    /// Whether connected-block highlight boxes are shown.
+    pub show_inv_box: bool
+    /// Whether a two-corner mass box selection is in progress.
+    pub mass_select: bool
+    /// First corner of the active mass box selection.
+    pub box_start: Pos3
+    /// Currently highlighted/selected block positions (capped at `MAX_FILTER_CONNECTED`).
+    pub selection: Vec<Pos3>
+    /// Server tick of the last accepted action (for 3-tick debounce).
+    pub last_action: u64
+}
+
+/// Returns an empty `ConfiguratorData`.
+pub fn ConfiguratorData.empty() -> ConfiguratorData {
+    ConfiguratorData {
+        bound: pos3(0i32, 0i32, 0i32, 0i32),
+        is_bound: false,
+        selecting: false,
+        show_inv_box: false,
+        mass_select: false,
+        box_start: pos3(0i32, 0i32, 0i32, 0i32),
+        selection: Vec.new<Pos3>(),
+        last_action: 0u64,
+    }
+}
+
+/// Clones a `ConfiguratorData`.
+pub fn ConfiguratorData.clone_data(d: ConfiguratorData) -> ConfiguratorData {
+    let sel: Vec<Pos3> = Vec.with_capacity<Pos3>(d.selection.len())
+    for i in 0u64..d.selection.len() {
+        sel.push(d.selection[i])
+    }
+    ConfiguratorData {
+        bound: d.bound,
+        is_bound: d.is_bound,
+        selecting: d.selecting,
+        show_inv_box: d.show_inv_box,
+        mass_select: d.mass_select,
+        box_start: d.box_start,
+        selection: move sel,
+        last_action: d.last_action,
+    }
+}
+
+/// Decoded Paint Kit / painted-block component state.
+pub struct PaintData {
+    /// Canonical Minecraft blockstate name (for example `"minecraft:stone"`), or `""` when unset.
+    pub state_name: str
+    /// Accumulated durability damage (`0..=PAINT_KIT_DURABILITY`).
+    pub damage: u32
+}
+
+/// Encodes `Pos3` as 16 little-endian bytes.
+pub fn encode_bound_pos(p: Pos3) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    wire.put_i32_le(mut out.view_of_mut(), 0u64, p.dim)
+    wire.put_i32_le(mut out.view_of_mut(), 4u64, p.x)
+    wire.put_i32_le(mut out.view_of_mut(), 8u64, p.y)
+    wire.put_i32_le(mut out.view_of_mut(), 12u64, p.z)
+    out
+}
+
+/// Decodes `Pos3` from an exact 16-byte little-endian payload.
+pub fn decode_bound_pos(raw: [u8]) -> Option<Pos3> {
+    if raw.len() != 16u64 { return .None }
+    .Some(Pos3 {
+        dim: wire.get_i32_le(raw, 0u64),
+        x: wire.get_i32_le(raw, 4u64),
+        y: wire.get_i32_le(raw, 8u64),
+        z: wire.get_i32_le(raw, 12u64),
+    })
+}
+
+/// Encodes `SimpleFilterData` as `2 + 9 * 12 = 110` bytes.
+pub fn encode_simple_filter(d: SimpleFilterData) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(110u64, 0u8)
+    out[0u64] = 1u8
+    let flags: u8 = (if d.match_comp { 1u8 } else { 0u8 }) | (if d.allow_list { 2u8 } else { 0u8 })
+    out[1u64] = flags
+    for i in 0u64..9u64 {
+        let off: u64 = 2u64 + i * 12u64
+        let k: ItemKey = d.slots[i]
+        wire.put_u64_le(mut out.view_of_mut(), off, k.hash)
+        wire.put_u32_le(mut out.view_of_mut(), off + 8u64, if k.hash == 0u64 { 0u32 } else { k.meta_id })
+    }
+    out
+}
+
+/// Decodes `SimpleFilterData` fail-closed from an exact 110-byte payload.
+pub fn decode_simple_filter(raw: [u8]) -> Option<SimpleFilterData> {
+    if raw.len() != 110u64 || raw[0u64] != 1u8 { return .None }
+    let flags: u8 = raw[1u64]
+    if (flags & 0xFCu8) != 0u8 { return .None }
+    let d: SimpleFilterData = SimpleFilterData.empty()
+    d.match_comp = (flags & 1u8) != 0u8
+    d.allow_list = (flags & 2u8) != 0u8
+    for i in 0u64..9u64 {
+        let off: u64 = 2u64 + i * 12u64
+        let h: u64 = wire.get_u64_le(raw, off)
+        let m: u32 = wire.get_u32_le(raw, off + 8u64)
+        if m == META_ID_INVALID { return .None }
+        d.slots[i] = if h == 0u64 { ItemKey.empty() } else { ItemKey { hash: h, meta_id: m } }
+    }
+    .Some(d)
+}
+
+/// Encodes `TagFilterData` as bounded binary bytes.
+pub fn encode_tag_filter(d: TagFilterData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(1u8)
+    b.push_byte(if d.allow_list { 1u8 } else { 0u8 })
+    let n: u64 = if d.tags.len() > MAX_TAG_FILTER_TAGS { MAX_TAG_FILTER_TAGS } else { d.tags.len() }
+    b.push_u16_le(n.to_u16())
+    for i in 0u64..n {
+        let t: str = truncate_utf8(d.tags[i], MAX_TAG_ID_BYTES)
+        let tb: [u8] = t
+        b.push_u16_le(tb.len().to_u16())
+        b.push_bytes(tb)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `TagFilterData` fail-closed.
+pub fn decode_tag_filter(raw: [u8]) -> Option<TagFilterData> {
+    if raw.len() < 4u64 || raw[0u64] != 1u8 || raw[1u64] > 1u8 { return .None }
+    let allow: bool = raw[1u64] == 1u8
+    let count: u64 = wire.get_u16_le(raw, 2u64).to_u64()
+    if count > MAX_TAG_FILTER_TAGS { return .None }
+    let off: u64 = 4u64
+    let tags: Vec<str> = Vec.with_capacity<str>(count)
+    for _i in 0u64..count {
+        if raw.len() - off < 2u64 { return .None }
+        let slen: u64 = wire.get_u16_le(raw, off).to_u64()
+        off += 2u64
+        if slen == 0u64 || slen > MAX_TAG_ID_BYTES || raw.len() - off < slen { return .None }
+        let s: str = std.text.from_utf8_slice(raw[off..off + slen]) ?? ""
+        if s.is_empty() || !is_valid_mc_id(s) { return .None }
+        tags.push(move s)
+        off += slen
+    }
+    if off != raw.len() { return .None }
+    .Some(TagFilterData { tags: move tags, allow_list: allow })
+}
+
+/// Encodes `ConfiguratorData` as bounded binary bytes.
+pub fn encode_configurator(d: ConfiguratorData) -> Vec<u8> {
+    let n: u64 = if d.selection.len() > MAX_FILTER_CONNECTED { MAX_FILTER_CONNECTED } else { d.selection.len() }
+    let out: Vec<u8> = Vec.filled<u8>(44u64 + n * 16u64, 0u8)
+    out[0u64] = 1u8
+    let flags: u8 = (if d.is_bound { 1u8 } else { 0u8 })
+        | (if d.selecting { 2u8 } else { 0u8 })
+        | (if d.show_inv_box { 4u8 } else { 0u8 })
+        | (if d.mass_select { 8u8 } else { 0u8 })
+    out[1u64] = flags
+    wire.put_u16_le(mut out.view_of_mut(), 2u64, n.to_u16())
+    wire.put_i32_le(mut out.view_of_mut(), 4u64, d.bound.dim)
+    wire.put_i32_le(mut out.view_of_mut(), 8u64, d.bound.x)
+    wire.put_i32_le(mut out.view_of_mut(), 12u64, d.bound.y)
+    wire.put_i32_le(mut out.view_of_mut(), 16u64, d.bound.z)
+    wire.put_i32_le(mut out.view_of_mut(), 20u64, d.box_start.dim)
+    wire.put_i32_le(mut out.view_of_mut(), 24u64, d.box_start.x)
+    wire.put_i32_le(mut out.view_of_mut(), 28u64, d.box_start.y)
+    wire.put_i32_le(mut out.view_of_mut(), 32u64, d.box_start.z)
+    wire.put_u64_le(mut out.view_of_mut(), 36u64, d.last_action)
+    for i in 0u64..n {
+        let off: u64 = 44u64 + i * 16u64
+        let p: Pos3 = d.selection[i]
+        wire.put_i32_le(mut out.view_of_mut(), off, p.dim)
+        wire.put_i32_le(mut out.view_of_mut(), off + 4u64, p.x)
+        wire.put_i32_le(mut out.view_of_mut(), off + 8u64, p.y)
+        wire.put_i32_le(mut out.view_of_mut(), off + 12u64, p.z)
+    }
+    out
+}
+
+/// Decodes `ConfiguratorData` fail-closed.
+pub fn decode_configurator(raw: [u8]) -> Option<ConfiguratorData> {
+    if raw.len() < 44u64 || raw[0u64] != 1u8 { return .None }
+    let flags: u8 = raw[1u64]
+    if (flags & 0xF0u8) != 0u8 { return .None }
+    let n: u64 = wire.get_u16_le(raw, 2u64).to_u64()
+    if n > MAX_FILTER_CONNECTED || raw.len() != 44u64 + n * 16u64 { return .None }
+    let sel: Vec<Pos3> = Vec.with_capacity<Pos3>(n)
+    for i in 0u64..n {
+        let off: u64 = 44u64 + i * 16u64
+        sel.push(Pos3 {
+            dim: wire.get_i32_le(raw, off),
+            x: wire.get_i32_le(raw, off + 4u64),
+            y: wire.get_i32_le(raw, off + 8u64),
+            z: wire.get_i32_le(raw, off + 12u64),
+        })
+    }
+    .Some(ConfiguratorData {
+        bound: Pos3 {
+            dim: wire.get_i32_le(raw, 4u64),
+            x: wire.get_i32_le(raw, 8u64),
+            y: wire.get_i32_le(raw, 12u64),
+            z: wire.get_i32_le(raw, 16u64),
+        },
+        is_bound: (flags & 1u8) != 0u8,
+        selecting: (flags & 2u8) != 0u8,
+        show_inv_box: (flags & 4u8) != 0u8,
+        mass_select: (flags & 8u8) != 0u8,
+        box_start: Pos3 {
+            dim: wire.get_i32_le(raw, 20u64),
+            x: wire.get_i32_le(raw, 24u64),
+            y: wire.get_i32_le(raw, 28u64),
+            z: wire.get_i32_le(raw, 32u64),
+        },
+        selection: move sel,
+        last_action: wire.get_u64_le(raw, 36u64),
+    })
+}
+
+/// Interns a single-key `MCP1` patch into `tbl` (Blood-range `meta_id`), returning `0` on failure.
+pub fn intern_single_comp(mut tbl: component.ComponentInternTable, key: str, payload: [u8]) -> u32 {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, key, payload)
+    component.ComponentInternTable.intern_patch(mut tbl, p) ?? 0u32
+}
+
+/// Interns a `PaintData` patch (`paint_state` + optional `paint_damage`).
+pub fn intern_paint_data(mut tbl: component.ComponentInternTable, state_name: str, damage: u32) -> u32 {
+    if state_name.is_empty() && damage == 0u32 {
+        return 0u32
+    }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    if !state_name.is_empty() {
+        let s: str = truncate_utf8(state_name, MAX_PAINT_STATE_BYTES)
+        let sb: [u8] = s
+        component.ComponentPatch.set_key(mut p, COMP_PAINT_STATE, sb)
+    }
+    if damage > 0u32 {
+        let db: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut db, 0u64, damage)
+        component.ComponentPatch.set_key(mut p, COMP_PAINT_DAMAGE, db)
+    }
+    component.ComponentInternTable.intern_patch(mut tbl, p) ?? 0u32
+}
+
+/// Reads `PaintData` from `tbl` for `meta_id`.
+pub fn lookup_paint_data(tbl: component.ComponentInternTable, meta_id: u32) -> PaintData {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID {
+        return PaintData { state_name: "", damage: 0u32 }
+    }
+    let .Some(p) = component.ComponentInternTable.lookup_patch(tbl, meta_id) else {
+        return PaintData { state_name: "", damage: 0u32 }
+    }
+    let name: str = match component.ComponentPatch.get_payload(p, COMP_PAINT_STATE) {
+        .Some(raw) => if raw.len() <= MAX_PAINT_STATE_BYTES { std.text.from_utf8_slice(raw) ?? "" } else { "" },
+        .None => "",
+    }
+    let dmg: u32 = match component.ComponentPatch.get_payload(p, COMP_PAINT_DAMAGE) {
+        .Some(raw) => if raw.len() == 4u64 { wire.get_u32_le(raw, 0u64) } else { 0u32 },
+        .None => 0u32,
+    }
+    PaintData { state_name: move name, damage: dmg }
+}
+
+/// Reads `toms_storage:bound_pos` from `tbl` for `meta_id`.
+pub fn lookup_bound_pos(tbl: component.ComponentInternTable, meta_id: u32) -> Option<Pos3> {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return .None }
+    let .Some(p) = component.ComponentInternTable.lookup_patch(tbl, meta_id) else { return .None }
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_BOUND_POS) else { return .None }
+    decode_bound_pos(raw)
+}
+
+/// Reads `toms_storage:simple_item_filter` from `tbl` for `meta_id` (returns default when absent).
+pub fn lookup_simple_filter(tbl: component.ComponentInternTable, meta_id: u32) -> SimpleFilterData {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return SimpleFilterData.empty() }
+    let .Some(p) = component.ComponentInternTable.lookup_patch(tbl, meta_id) else { return SimpleFilterData.empty() }
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_SIMPLE_FILTER) else { return SimpleFilterData.empty() }
+    decode_simple_filter(raw) ?? SimpleFilterData.empty()
+}
+
+/// Reads `toms_storage:tag_filter` from `tbl` for `meta_id` (returns default when absent).
+pub fn lookup_tag_filter(tbl: component.ComponentInternTable, meta_id: u32) -> TagFilterData {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return TagFilterData.empty() }
+    let .Some(p) = component.ComponentInternTable.lookup_patch(tbl, meta_id) else { return TagFilterData.empty() }
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_TAG_FILTER) else { return TagFilterData.empty() }
+    decode_tag_filter(raw) ?? TagFilterData.empty()
+}
+
+/// Reads `toms_storage:configurator` from `tbl` for `meta_id` (returns default when absent).
+pub fn lookup_configurator(tbl: component.ComponentInternTable, meta_id: u32) -> ConfiguratorData {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return ConfiguratorData.empty() }
+    let .Some(p) = component.ComponentInternTable.lookup_patch(tbl, meta_id) else { return ConfiguratorData.empty() }
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_CONFIGURATOR) else { return ConfiguratorData.empty() }
+    decode_configurator(raw) ?? ConfiguratorData.empty()
+}
+
+/// Pushes a Blood-range `meta_id` to the host `ComponentInternBridge` wrapped in `minecraft:custom_data`.
+pub fn push_meta_to_host(tbl: component.ComponentInternTable, meta_id: u32) -> bool needs { marrow.WorldWrite } {
+    if meta_id == 0u32 { return true }
+    if meta_id == META_ID_INVALID { return false }
+    if meta_id < component.BLOOD_META_ID_MIN { return true }
+    let .Some(raw) = component.ComponentInternTable.lookup_by_id(tbl, meta_id) else {
+        return true
+    }
+    let .Some(wrapped) = component.wrap_host_custom_data_mcp1(raw) else {
+        return false
+    }
+    if wrapped.len() == 0u64 || wrapped.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+        return false
+    }
+    marrow.WorldWrite.component_intern(meta_id, wrapped.view_of())
+}

@@ -1,0 +1,15 @@
+namespace tomsstorage
+
+// Clean-room, unofficial Marrow port of Tom's Simple Storage Mod (2.13.0, MIT)
+// for standalone vanilla Minecraft 26.4.1.
+// Original mod: Copyright (c) 2020 tom5454 (https://github.com/tom5454/Toms-Storage).
+// Not made by, endorsed by, or affiliated with the upstream author.
+
+/// Mod version string matching `marrow.blood`.
+pub const MOD_VERSION: str = "0.0.1"
+
+/// Pinned upstream Tom's Simple Storage Mod version.
+pub const UPSTREAM_VERSION: str = "2.13.0"
+
+/// Pinned upstream Git commit SHA on `tom5454/Toms-Storage` (`snapshot` branch, 26.4 port).
+pub const UPSTREAM_COMMIT: str = "1f77614b58ebfebb189c5634d840fcd9eddbc8f8"

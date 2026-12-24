@@ -1,0 +1,1628 @@
+namespace tomsstorage
+
+// Live Marrow SDK v3 hook entrypoints, `LiveTsRead` / `LiveTsWrite` layers,
+// `std.Box<TsLiveState>` state lease (tiny stack frames for the 1 MiB Windows
+// JVM render thread), `PortBus` endpoint sync, pending `set_player_slot` echo
+// guard, and JEI `[+]` recipe transfer integration.
+
+priv const MAX_CLOT_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+priv const PORTBUS_ITEM_CAP: i64 = 64i64
+priv const PENDING_SLOT_TTL_TICKS: u64 = 4u64
+
+/// Pending `set_player_slot` write guarded against stale host-mirror echoes.
+@derive(Copy, Eq)
+pub struct PendingSlotWrite {
+    /// Expected stack written to the host.
+    pub stack: ItemStack
+    /// Server tick after which the guard expires.
+    pub until_tick: u64
+    /// True while active.
+    pub active: bool
+}
+
+/// Registered `PortBus` endpoint owned by `tomsstorage`.
+@derive(Copy, Eq)
+pub struct OwnedPort {
+    /// Block position.
+    pub pos: Pos3
+    /// Registered face (`FACE_NONE`).
+    pub face: u8
+}
+
+/// Full heap-boxed live mod state.
+pub struct TsLiveState {
+    /// Authoritative world state (nodes, terminals, cabinets, filters, links, components, catalog, tags, recipes).
+    pub world: TsWorld
+    /// Active server-side player sessions keyed by `player_id`.
+    pub sessions: Map<u32, PlayerSession>
+    /// Local player ID of the currently open client screen (`0` when closed).
+    pub local_screen_pid: u32
+    /// Client-only UI state.
+    pub ui: TsUiState
+    /// Reusable GPU mesh/texture cache.
+    pub render: TsRenderCache
+    /// Per-player C2S rate limiter.
+    pub rate: RateLimiter
+    /// Pending local-player slot writes guarding against stale mirror echoes.
+    pub pending_slots: [PendingSlotWrite; 41]
+    /// Player ID whose `pending_slots` are tracked.
+    pub pending_pid: u32
+    /// Owned `PortBus` endpoints (unregistered cleanly on break/shutdown).
+    pub owned_ports: Vec<OwnedPort>
+    /// Last `WorldRead.block_changes` sequence processed.
+    pub last_block_change_seq: u64
+    /// True when `components` must be re-pushed to the host after `on_world_load`.
+    pub need_reintern_components: bool
+    /// True when loaded `LevelEmitter` redstone signals must be re-published after `on_world_load`.
+    pub need_resync_redstone: bool
+    /// Last server tick observed.
+    pub last_server_tick: u64
+    /// Last client tick observed.
+    pub last_client_tick: u64
+}
+
+/// 8-byte wrapper stored directly in `marrow.StateLease` so hook stack frames stay tiny.
+pub struct TsStateBox {
+    /// Heap-allocated `TsLiveState`.
+    pub inner: std.Box<TsLiveState>
+}
+
+priv fn new_live_box() -> TsStateBox {
+    let empty_pw: PendingSlotWrite = PendingSlotWrite { stack: ItemStack.empty(), until_tick: 0u64, active: false }
+    TsStateBox {
+        inner: std.Box.new<TsLiveState>(TsLiveState {
+            world: TsWorld.new(),
+            sessions: Map.new<u32, PlayerSession>(),
+            local_screen_pid: 0u32,
+            ui: TsUiState.new(),
+            render: TsRenderCache.new(),
+            rate: RateLimiter.new(),
+            pending_slots: [empty_pw; 41],
+            pending_pid: 0u32,
+            owned_ports: Vec.new<OwnedPort>(),
+            last_block_change_seq: 0u64,
+            need_reintern_components: false,
+            need_resync_redstone: false,
+            last_server_tick: 0u64,
+            last_client_tick: 0u64,
+        }),
+    }
+}
+
+priv fn read_state_name_live(pos: Pos3) -> str needs { marrow.WorldRead } {
+    let sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    if sid == 0u32 || sid == marrow.BLOCK_UNLOADED { return "" }
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(sid, mut buf)
+    if n <= 0i64 || n.to_u64() > 256u64 { return "" }
+    std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
+}
+
+/// Live `TsRead` layer delegating to `marrow.WorldRead`.
+pub layer LiveTsRead(_tag: u8): TsRead needs { marrow.WorldRead } {
+    fn is_loaded(pos: Pos3) -> bool {
+        marrow.WorldRead.is_loaded(pos.dim, pos.x >> 4i32, pos.z >> 4i32)
+    }
+    fn block_state_name(pos: Pos3) -> str {
+        read_state_name_live(pos)
+    }
+    fn sees_sky(pos: Pos3) -> bool {
+        marrow.WorldRead.sees_sky(pos.dim, pos.x, pos.y, pos.z)
+    }
+    fn beacon_level_override(_pos: Pos3) -> i32 {
+        -1i32
+    }
+    fn redstone_at(pos: Pos3) -> u8 {
+        marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z)
+    }
+    fn vanilla_slot(pos: Pos3, face: u8, slot: u16) -> ItemStack {
+        let sh: marrow.StackHandle = marrow.WorldRead.port_slot_get(pos.dim, pos.x, pos.y, pos.z, face, slot)
+        ItemStack.from_handle(sh)
+    }
+    fn portbus_at(target: Pos3, target_face: u8) -> marrow.PortView {
+        let f: u8 = if target_face < 6u8 { target_face } else { FACE_NORTH }
+        let from: Pos3 = Pos3.step(target, f)
+        marrow.WorldRead.port_query_neighbor(from.dim, from.x, from.y, from.z, face_opposite(f), marrow.PORT_DOMAIN_ITEM)
+    }
+    fn crate_entities(pos: Pos3) -> Vec<CrateEntityItem> {
+        let out: Vec<CrateEntityItem> = Vec.new<CrateEntityItem>()
+        let ids: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+        let mn: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64() }
+        let mx: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 1.0f64, y: pos.y.to_f64() + 1.0f64, z: pos.z.to_f64() + 1.0f64 }
+        let n: u32 = marrow.WorldRead.entity_query_box(pos.dim, mn, mx, mut ids)
+        let lim: u64 = if n.to_u64() > 64u64 { 64u64 } else { n.to_u64() }
+        let item_ent_h: u64 = mc_hash("item")
+        for i in 0u64..lim {
+            let eid: ai.EntityId = ids[i]
+            if marrow.WorldRead.entity_get(eid) is .Some(info) {
+                if (info.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 { continue }
+                if info.type_hash != 0u64 && info.type_hash != item_ent_h { continue }
+            }
+            let sh: marrow.StackHandle = marrow.WorldRead.entity_item(eid, marrow.ENTITY_HAND_MAIN)
+            let st: ItemStack = ItemStack.from_handle(sh)
+            if !ItemStack.is_empty(st) {
+                out.push(CrateEntityItem { entity_id: eid, stack: st })
+            }
+        }
+        out
+    }
+    fn vanilla_supports_meta() -> bool {
+        // GAP-01: Mc264Adapter.publishPortFace marks component-bearing items META_ID_INVALID
+        // and rtw_storage_transfer zeroes meta_id for raw xxh64 hashes on snap-f2ab81b0.
+        // Fail closed so enchanted/named/damaged/mod-component items are never stripped.
+        false
+    }
+}
+
+/// Live `TsWrite` layer delegating to `marrow.WorldRead` and `marrow.WorldWrite`.
+pub layer LiveTsWrite(_tag: u8): TsWrite needs { marrow.WorldRead, marrow.WorldWrite } {
+    fn vanilla_insert(
+        pos: Pos3, face: u8, slot_count: u16, is_shulker: bool,
+        key: ItemKey, amount: i64, max_stack: i64, item_is_shulker: bool, simulate: bool,
+    ) -> i64 {
+        if amount <= 0i64 || !ItemKey.is_valid(key) || key.meta_id != 0u32 { return 0i64 }
+        if is_shulker && item_is_shulker { return 0i64 }
+        // Compute exact room respecting `max_stack` (guards against GAP-01 empty-slot cap=64).
+        let ms: i64 = if max_stack < 1i64 { 1i64 } else { max_stack }
+        let room: i64 = 0i64
+        for s in 0u16..slot_count {
+            if room >= amount { break }
+            let st: ItemStack = ItemStack.from_handle(marrow.WorldRead.port_slot_get(pos.dim, pos.x, pos.y, pos.z, face, s))
+            if ItemStack.is_empty(st) {
+                room += ms
+            } else if st.key == key && st.count < ms {
+                room += ms - st.count
+            }
+        }
+        let ask: i64 = if amount < room { amount } else { room }
+        if ask <= 0i64 { return 0i64 }
+        // For unstackable/16-stack items, cap a single call to `ms` so rtw_storage_transfer
+        // never packs > ms into one empty mirror slot.
+        let safe_ask: i64 = if ms < 64i64 && ask > ms { ms } else { ask }
+        let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+            pos.dim, pos.x, pos.y, pos.z, face, resource.key_from_bits(key.hash), safe_ask, simulate,
+        )
+        if res.moved > 0i64 { res.moved } else { 0i64 }
+    }
+    fn vanilla_extract(pos: Pos3, face: u8, slot_count: u16, key: ItemKey, max_amount: i64, keep_last: bool, simulate: bool) -> i64 {
+        if max_amount <= 0i64 || !ItemKey.is_valid(key) || key.meta_id != 0u32 { return 0i64 }
+        let ask: i64 = max_amount
+        if keep_last {
+            // GAP-01: storage_transfer has no slot index and drains the first matching slot first.
+            // Cap at (first_matching_slot.count - 1) so no slot is ever drained below 1.
+            let first_avail: i64 = 0i64
+            for s in 0u16..slot_count {
+                let st: ItemStack = ItemStack.from_handle(marrow.WorldRead.port_slot_get(pos.dim, pos.x, pos.y, pos.z, face, s))
+                if !ItemStack.is_empty(st) && st.key == key {
+                    first_avail = if st.count > 1i64 { st.count - 1i64 } else { 0i64 }
+                    break
+                }
+            }
+            if first_avail <= 0i64 { return 0i64 }
+            if ask > first_avail { ask = first_avail }
+        }
+        let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+            pos.dim, pos.x, pos.y, pos.z, face, resource.key_from_bits(key.hash), -ask, simulate,
+        )
+        if res.moved < 0i64 { -res.moved } else { 0i64 }
+    }
+    fn portbus_insert(pos: Pos3, face: u8, key: ItemKey, amount: i64, simulate: bool) -> i64 {
+        if amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
+        marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ITEM, key.hash, key.meta_id, amount, simulate)
+    }
+    fn portbus_extract(pos: Pos3, face: u8, key: ItemKey, max_amount: i64, simulate: bool) -> i64 {
+        if max_amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
+        marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ITEM, key.hash, key.meta_id, max_amount, simulate)
+    }
+    fn crate_spawn(pos: Pos3, key: ItemKey, amount: i64, simulate: bool) -> i64 {
+        if amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
+        let take: i64 = if amount > 64i64 { 64i64 } else { amount }
+        if simulate { return take }
+        let p: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+        let rs: resource.ResourceStack = resource.ResourceStack { key: ItemKey.to_drop_resource_key(key), amount: take }
+        let eid: ai.EntityId = marrow.WorldWrite.drop_item(pos.dim, p, rs)
+        if eid == ai.ENTITY_NULL { 0i64 } else { take }
+    }
+    fn crate_extract(pos: Pos3, key: ItemKey, max_amount: i64, simulate: bool) -> i64 {
+        // GAP-10: no atomic partial ItemEntity split opcode; only take whole entities <= max_amount.
+        if max_amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
+        let ids: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+        let mn: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64() }
+        let mx: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 1.0f64, y: pos.y.to_f64() + 1.0f64, z: pos.z.to_f64() + 1.0f64 }
+        let n: u32 = marrow.WorldRead.entity_query_box(pos.dim, mn, mx, mut ids)
+        let lim: u64 = if n.to_u64() > 64u64 { 64u64 } else { n.to_u64() }
+        let got: i64 = 0i64
+        for i in 0u64..lim {
+            if got >= max_amount { break }
+            let eid: ai.EntityId = ids[i]
+            let st: ItemStack = ItemStack.from_handle(marrow.WorldRead.entity_item(eid, marrow.ENTITY_HAND_MAIN))
+            if !ItemStack.is_empty(st) && st.key == key && st.count <= max_amount - got {
+                if simulate || marrow.WorldWrite.entity_despawn(eid) {
+                    got += st.count
+                }
+            }
+        }
+        got
+    }
+    fn drop_at(pos: Pos3, stack: ItemStack) {
+        if ItemStack.is_empty(stack) || !ItemKey.is_valid(stack.key) { return }
+        let p: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+        let rs: resource.ResourceStack = resource.ResourceStack { key: ItemKey.to_drop_resource_key(stack.key), amount: stack.count }
+        let _ = marrow.WorldWrite.drop_item(pos.dim, p, rs)
+    }
+    fn set_redstone(pos: Pos3, power: u8) {
+        marrow.WorldWrite.redstone_set(pos.dim, pos.x, pos.y, pos.z, power)
+    }
+    fn set_block_state_name(pos: Pos3, state_name: str) {
+        if marrow.WorldRead.block_state_id(state_name) is .Some(sid) {
+            marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, sid)
+        }
+    }
+}
+
+priv fn cfg_truthy(s: str) -> bool {
+    s == "1" || s == "true" || s == "True"
+}
+
+priv fn ensure_host_data(mut st: TsLiveState) needs { marrow.Core, marrow.Data } {
+    let max_hex: u64 = MAX_CLOT_BYTES * 2u64
+    if !st.world.catalog.vcat_loaded {
+        let hx: str = marrow.Core.cfg_get_str(CFG_VCAT_HEX, "")
+        if hx.len() > 0u64 && hx.len() <= max_hex {
+            let hb: [u8] = hx
+            if prim.decode_hex_bytes(hb) is .Some(raw) {
+                let _ = ItemCatalog.load_vcat(mut st.world.catalog, raw.view_of())
+            }
+        }
+    }
+    if !st.world.tags.loaded {
+        let hx: str = marrow.Core.cfg_get_str(CFG_VANILLA_TAGS_HEX, "")
+        if hx.len() > 0u64 && hx.len() <= max_hex {
+            let hb: [u8] = hx
+            if prim.decode_hex_bytes(hb) is .Some(raw) {
+                let _ = TagIndex.load_mtag(mut st.world.tags, raw.view_of())
+            }
+        }
+    }
+    if !st.world.recipes.clot_loaded {
+        let probe: [u8; 1] = [0u8; 1]
+        let total: i64 = marrow.Data.read_clot_section(content.SECT_RECIPE_GRAPH.to_u8(), mut probe[0u64..0u64])
+        if total > 0i64 && total.to_u64() <= MAX_CLOT_BYTES {
+            let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+            let got: i64 = marrow.Data.read_clot_section(content.SECT_RECIPE_GRAPH.to_u8(), mut buf.view_of_mut())
+            if got == total {
+                let _ = RecipeBook.load_mrcp(mut st.world.recipes, buf.view_of())
+                st.world.recipes.clot_loaded = true
+            }
+        }
+    }
+    if !st.world.recipes.vanilla_loaded {
+        let hx: str = marrow.Core.cfg_get_str(CFG_VANILLA_RECIPES_HEX, "")
+        if hx.len() > 0u64 && hx.len() <= max_hex {
+            let hb: [u8] = hx
+            if prim.decode_hex_bytes(hb) is .Some(raw) {
+                let added: u32 = RecipeBook.load_mrcp(mut st.world.recipes, raw.view_of())
+                if added > 0u32 {
+                    st.world.recipes.vanilla_loaded = true
+                    let tks: Vec<Pos3> = Vec.new<Pos3>()
+                    let kv: [Pos3] = st.world.terminals.keys_view()
+                    for i in 0u64..kv.len() { tks.push(kv[i]) }
+                    for i in 0u64..tks.len() { refresh_terminal_craft_result(mut st.world, tks[i]) }
+                }
+            }
+        }
+    }
+}
+
+priv fn read_player_inv(st: TsLiveState, pid: u32, carried: ItemStack, now_tick: u64) -> PlayerInv needs { marrow.WorldRead } {
+    let inv: PlayerInv = PlayerInv.empty()
+    let use_pending: bool = st.pending_pid == pid
+    for i in 0u64..PLAYER_INV_SLOTS {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, i.to_u16())
+        let got: ItemStack = ItemCatalog.stack_from_handle(st.world.catalog, sh)
+        if use_pending && st.pending_slots[i].active && now_tick <= st.pending_slots[i].until_tick && got != st.pending_slots[i].stack {
+            inv.slots[i] = st.pending_slots[i].stack
+        } else {
+            inv.slots[i] = got
+        }
+    }
+    inv.carried = carried
+    inv
+}
+
+priv fn flush_player_inv(mut st: TsLiveState, pid: u32, inv: PlayerInv, now_tick: u64) needs { marrow.WorldWrite } {
+    if inv.dirty_mask == 0u64 { return }
+    if st.pending_pid != pid {
+        let empty_pw: PendingSlotWrite = PendingSlotWrite { stack: ItemStack.empty(), until_tick: 0u64, active: false }
+        st.pending_slots = [empty_pw; 41]
+        st.pending_pid = pid
+    }
+    for i in 0u64..PLAYER_INV_SLOTS {
+        if (inv.dirty_mask & (1u64 << i)) == 0u64 { continue }
+        let s: ItemStack = inv.slots[i]
+        if !ItemStack.is_empty(s) && s.key.meta_id != 0u32 {
+            let _ = push_meta_to_host(st.world.components, s.key.meta_id)
+        }
+        if marrow.WorldWrite.set_player_slot(pid, i.to_u16(), ItemStack.to_handle(s)) {
+            st.pending_slots[i] = PendingSlotWrite { stack: s, until_tick: now_tick + PENDING_SLOT_TTL_TICKS, active: true }
+        }
+    }
+}
+
+priv fn drop_stack_safe(st: TsLiveState, pos: Pos3, s: ItemStack) needs { marrow.WorldWrite } {
+    if ItemStack.is_empty(s) || !ItemKey.is_valid(s.key) { return }
+    if s.key.meta_id != 0u32 {
+        let _ = push_meta_to_host(st.world.components, s.key.meta_id)
+    }
+    let p: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+    let _ = marrow.WorldWrite.drop_item(pos.dim, p, resource.ResourceStack { key: ItemKey.to_drop_resource_key(s.key), amount: s.count })
+}
+
+priv fn build_caller(pid: u32, tick: u64, seed: u64) -> CallerCtx needs { marrow.WorldRead } {
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    let dim: i32 = marrow.WorldRead.player_dim(pid)
+    let uuid: Uuid128 = match marrow.WorldRead.player_uuid(pid) {
+        .Some((hi, lo)) => Uuid128 { hi: hi, lo: lo },
+        .None => Uuid128 { hi: 0u64, lo: pid.to_u64() + 1u64 },
+    }
+    let name: str = marrow.WorldRead.player_name(pid)
+    let alive: bool = true
+    let spec: bool = false
+    let creat: bool = false
+    if marrow.WorldRead.player_vitals(pid) is .Some(v) {
+        alive = (v.flags & marrow.PLAYER_FLAG_DEAD) == 0u32 && v.health > 0.0f32
+        spec = v.game_mode == marrow.GAME_MODE_SPECTATOR
+        creat = v.game_mode == marrow.GAME_MODE_CREATIVE
+    }
+    CallerCtx {
+        player_id: pid,
+        uuid: uuid,
+        name: move name,
+        dim: dim,
+        pos: pos,
+        alive: alive,
+        spectator: spec,
+        creative: creat,
+        tick: tick,
+        rng_seed: seed,
+    }
+}
+
+priv fn send_toast(mut st: TsLiveState, pid: u32, msg: str) needs { marrow.Net } {
+    if msg.is_empty() { return }
+    st.ui.toast_text = msg.clone()
+    st.ui.toast_until_tick = st.last_client_tick + 60u64
+    let raw: Vec<u8> = encode_s2c_toast(msg)
+    let _ = marrow.Net.send_player(pid, marrow.channel_hash(CHAN_S2C), raw.view_of())
+}
+
+priv fn sync_active_screen_cfg(st: TsLiveState) needs { marrow.Save } {
+    let sid: u16 = if st.local_screen_pid != 0u32 {
+        match st.sessions.get_view(st.local_screen_pid) {
+            .Some(s) => s.screen_id,
+            .None => SCREEN_NONE,
+        }
+    } else {
+        SCREEN_NONE
+    }
+    marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "${sid}")
+}
+
+priv fn open_player_session(
+    mut st: TsLiveState,
+    pid: u32,
+    sid: u16,
+    pos: Pos3,
+    locked_slot: u16,
+    filter_host: FilterHost,
+    wireless: bool,
+    now_tick: u64,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    // Refund any previous carried stack before switching screens.
+    let prev_rev: u32 = 0u32
+    if st.sessions.remove(pid) is .Some(old) {
+        prev_rev = old.screen_rev
+        if !ItemStack.is_empty(old.carried) {
+            let inv: PlayerInv = read_player_inv(st, pid, old.carried, now_tick)
+            let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+            let dp: Pos3 = pos3(marrow.WorldRead.player_dim(pid), std.f64.floor(ppos.x).to_i32(), std.f64.floor(ppos.y).to_i32(), std.f64.floor(ppos.z).to_i32())
+            provide { LiveTsWrite(0u8) } {
+                refund_carried(mut inv, st.world.catalog, old.locked_slot, dp)
+            }
+            flush_player_inv(mut st, pid, inv, now_tick)
+        }
+    }
+    let sess: PlayerSession = PlayerSession {
+        player_id: pid,
+        screen_id: sid,
+        screen_rev: prev_rev + 1u32,
+        pos: pos,
+        locked_slot: locked_slot,
+        filter_host: filter_host,
+        tag_sample: ItemKey.empty(),
+        carried: ItemStack.empty(),
+        wireless: wireless,
+    }
+    st.sessions.insert(pid, move sess)
+    st.local_screen_pid = pid
+    TsUiState.reset_screen(mut st.ui)
+    let _ = marrow.WorldWrite.open_screen(pid, sid, pos.dim, pos.x, pos.y, pos.z)
+    sync_active_screen_cfg(st)
+}
+
+priv fn close_player_session(mut st: TsLiveState, pid: u32, now_tick: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if st.sessions.remove(pid) is .Some(old) {
+        if !ItemStack.is_empty(old.carried) {
+            let inv: PlayerInv = read_player_inv(st, pid, old.carried, now_tick)
+            let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+            let dp: Pos3 = pos3(marrow.WorldRead.player_dim(pid), std.f64.floor(ppos.x).to_i32(), std.f64.floor(ppos.y).to_i32(), std.f64.floor(ppos.z).to_i32())
+            provide { LiveTsWrite(0u8) } {
+                refund_carried(mut inv, st.world.catalog, old.locked_slot, dp)
+            }
+            flush_player_inv(mut st, pid, inv, now_tick)
+        }
+        let _ = marrow.WorldWrite.close_screen(pid)
+    }
+    if st.local_screen_pid == pid {
+        st.local_screen_pid = 0u32
+        TsUiState.reset_screen(mut st.ui)
+        sync_active_screen_cfg(st)
+    }
+}
+
+priv fn close_sessions_for_pos(mut st: TsLiveState, pos: Pos3, now_tick: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let pids: Vec<u32> = Vec.new<u32>()
+    let kv: [u32] = st.sessions.keys_view()
+    for i in 0u64..kv.len() {
+        let pid: u32 = kv[i]
+        if st.sessions.get_view(pid) is .Some(s) {
+            if s.screen_id != SCREEN_NONE && s.pos == pos {
+                pids.push(pid)
+            }
+        }
+    }
+    for i in 0u64..pids.len() {
+        close_player_session(mut st, pids[i], now_tick)
+    }
+}
+
+priv fn held_slot_for(pid: u32, hand: u8) -> u16 needs { marrow.WorldRead } {
+    if hand == 1u8 {
+        PLAYER_OFFHAND_SLOT
+    } else {
+        let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
+        if sel <= 8u32 { sel.to_u16() } else { 0u16 }
+    }
+}
+
+priv fn local_player_id() -> u32 needs { marrow.WorldRead } {
+    let buf: [u32; 4] = [0u32; 4]
+    let n: u32 = marrow.WorldRead.player_list(mut buf)
+    if n > 0u32 && buf[0u64] != 0u32 { buf[0u64] } else { marrow.LOCAL_PLAYER_ID }
+}
+
+priv fn look_dir(yaw_deg: f32, pitch_deg: f32) -> marrow.Vec3d {
+    let deg2rad: f64 = 0.017453292519943295f64
+    let y: f64 = yaw_deg.to_f64() * deg2rad
+    let p: f64 = pitch_deg.to_f64() * deg2rad
+    let cp: f64 = std.f64.cos(p)
+    marrow.Vec3d {
+        x: -std.f64.sin(y) * cp,
+        y: -std.f64.sin(p),
+        z: std.f64.cos(y) * cp,
+    }
+}
+
+priv fn sync_portbus_for_node(mut st: TsLiveState, pos: Pos3, kind: BlockKind, add: bool) needs { marrow.WorldWrite } {
+    let wants: bool = kind == .Connector || kind == .Interface || kind == .FilingCabinet || kind == .OpenCrate || kind == .Proxy
+    if !wants { return }
+    if add {
+        for i in 0u64..st.owned_ports.len() {
+            if st.owned_ports[i].pos == pos { return }
+        }
+        if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_INSERT, PORTBUS_ITEM_CAP) {
+            st.owned_ports.push(OwnedPort { pos: pos, face: FACE_NONE })
+        }
+    } else {
+        for i in 0u64..st.owned_ports.len() {
+            if st.owned_ports[i].pos == pos {
+                let _ = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+                let last: u64 = st.owned_ports.len() - 1u64
+                if i != last { st.owned_ports[i] = st.owned_ports[last] }
+                let _ = st.owned_ports.pop() ?? OwnedPort { pos: pos, face: FACE_NONE }
+                return
+            }
+        }
+    }
+}
+
+priv fn drain_owned_portbus_inputs(mut st: TsLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    // Reclaim any items pushed into our registered PortBus endpoints by other Marrow mods
+    // (LaserIO, RS2, Mekanism) and route them into the backing network/cabinet/crate.
+    for i in 0u64..st.owned_ports.len() {
+        let op: OwnedPort = st.owned_ports[i]
+        let from: Pos3 = Pos3.step(op.pos, FACE_NORTH)
+        let pv: marrow.PortView = marrow.WorldRead.port_query_neighbor(from.dim, from.x, from.y, from.z, FACE_SOUTH, marrow.PORT_DOMAIN_ITEM)
+        if !pv.present || pv.amount <= 0i64 || pv.resource_hash == 0u64 || pv.meta_id == META_ID_INVALID { continue }
+        let k: ItemKey = ItemKey { hash: pv.resource_hash, meta_id: pv.meta_id }
+        let (eps, _is_net, ok) = provide { LiveTsRead(0u8) } {
+            resolve_network_inventory(st.world, op.pos, op.pos, FACE_NONE)
+        }
+        if !ok || eps.is_empty() { continue }
+        let sim_rem: ItemStack = provide { LiveTsRead(0u8), LiveTsWrite(0u8) } {
+            push_to_endpoints(mut st.world, eps.view_of(), ItemStack { key: k, count: pv.amount }, true)
+        }
+        let fit: i64 = pv.amount - sim_rem.count
+        if fit <= 0i64 { continue }
+        let took: i64 = marrow.WorldWrite.port_extract(op.pos.dim, op.pos.x, op.pos.y, op.pos.z, FACE_NONE, marrow.PORT_DOMAIN_ITEM, k.hash, k.meta_id, fit, false)
+        if took > 0i64 {
+            let rem: ItemStack = provide { LiveTsRead(0u8), LiveTsWrite(0u8) } {
+                push_to_endpoints(mut st.world, eps.view_of(), ItemStack { key: k, count: took }, false)
+            }
+            if !ItemStack.is_empty(rem) {
+                drop_stack_safe(st, op.pos, rem)
+            }
+        }
+    }
+}
+
+priv fn handle_paint_kit_use(
+    mut st: TsLiveState,
+    ev: marrow.EventContext,
+    pos: Pos3,
+    sneaking: bool,
+    creative: bool,
+    now_tick: u64,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pid: u32 = ev.player_id
+    let slot: u16 = held_slot_for(pid, ev.hand)
+    let inv: PlayerInv = read_player_inv(st, pid, ItemStack.empty(), now_tick)
+    let held: ItemStack = inv.slots[slot.to_u64()]
+    if held.key.hash != ts_hash(ITM_PAINT_KIT) { return false }
+    let pd: PaintData = lookup_paint_data(st.world.components, held.key.meta_id)
+
+    if sneaking {
+        // Sample solid full-cube non-block-entity block.
+        let sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+        if sid == 0u32 || sid == marrow.BLOCK_UNLOADED { return true }
+        let s_arr: [u32; 1] = [sid]
+        let f_arr: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+        let fn_cnt: u32 = marrow.WorldRead.block_facts(s_arr, mut f_arr)
+        if fn_cnt == 1u32 && (f_arr[0u64].flags & marrow.BLOCK_ENTITY) == 0u32
+            && (f_arr[0u64].flags & (marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_LAVA | marrow.BLOCK_REPLACEABLE)) == 0u32
+            && !st.world.node_by_pos.contains(pos)
+        {
+            let sn: str = read_state_name_live(pos)
+            if !sn.is_empty() {
+                let nm: u32 = intern_paint_data(mut st.world.components, sn, pd.damage)
+                PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_PAINT_KIT), nm, 1i64))
+                flush_player_inv(mut st, pid, inv, now_tick)
+                st.world.dirty = true
+            }
+        }
+        return true
+    }
+
+    // Apply stored paint to an IPaintable block.
+    if pd.state_name.is_empty() { return false }
+    let .Some(ni) = TsWorld.node_idx(st.world, pos) else { return false }
+    let k: BlockKind = st.world.nodes[ni].kind
+    if !BlockKind.is_paintable(k) { return false }
+    if st.world.nodes[ni].paint_state == pd.state_name { return true }
+    if k == .Trim {
+        st.world.nodes[ni].kind = .PaintedTrim
+        if marrow.WorldRead.block_state_id("toms_storage:painted_trim") is .Some(psid) {
+            marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, psid)
+        }
+    }
+    st.world.nodes[ni].paint_state = pd.state_name.clone()
+    st.world.dirty = true
+    marrow.WorldWrite.mark_section_dirty(pos.dim, pos.x >> 4i32, pos.y >> 4i32, pos.z >> 4i32)
+    marrow.WorldWrite.play_sound(
+        mc_hash("item.bucket.empty"), 0u64, pos.dim,
+        marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 },
+        1.0f32, 1.0f32, 0u16,
+    )
+    if !creative {
+        let next_dmg: u32 = pd.damage + 1u32
+        if next_dmg >= PAINT_KIT_DURABILITY {
+            PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(mc_hash("bucket"), 0u32, 1i64))
+        } else {
+            let nm: u32 = intern_paint_data(mut st.world.components, pd.state_name, next_dmg)
+            PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_PAINT_KIT), nm, 1i64))
+        }
+        flush_player_inv(mut st, pid, inv, now_tick)
+    }
+    true
+}
+
+priv fn handle_configurator_use(
+    mut st: TsLiveState,
+    pid: u32,
+    hand: u8,
+    use_on: Option<Pos3>,
+    sneaking: bool,
+    now_tick: u64,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let slot: u16 = held_slot_for(pid, hand)
+    let inv: PlayerInv = read_player_inv(st, pid, ItemStack.empty(), now_tick)
+    let held: ItemStack = inv.slots[slot.to_u64()]
+    if held.key.hash != ts_hash(ITM_CONFIGURATOR) { return false }
+    let cd: ConfiguratorData = lookup_configurator(st.world.components, held.key.meta_id)
+    if cd.last_action > 0u64 && now_tick >= cd.last_action && now_tick - cd.last_action < 3u64 {
+        return true
+    }
+    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    let pdim: i32 = marrow.WorldRead.player_dim(pid)
+
+    if cd.is_bound && cd.bound.dim == pdim && Pos3.center_dist_sqr(cd.bound, ppos) < 256.0f64 {
+        let bp: Pos3 = cd.bound
+        if !st.world.block_filters.contains(bp) {
+            PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_CONFIGURATOR), 0u32, 1i64))
+            flush_player_inv(mut st, pid, inv, now_tick)
+        } else if use_on is .Some(up) {
+            if cd.selecting && !sneaking && up != bp {
+                if st.world.block_filters.remove(bp) is .Some(bf0) {
+                    let bf: BlockFilter = move bf0
+                    if !BlockFilter.remove_connected(mut bf, up) {
+                        let dropped: ItemStack = TsWorld.remove_block_filter(mut st.world, up)
+                        if !ItemStack.is_empty(dropped) { drop_stack_safe(st, up, dropped) }
+                        let _ = BlockFilter.add_connected(mut bf, up)
+                    }
+                    cd.selection.clear()
+                    for i in 0u64..bf.connected.len() { cd.selection.push(bf.connected[i]) }
+                    cd.last_action = now_tick
+                    st.world.block_filters.insert(bp, move bf)
+                    st.world.dirty = true
+                    let enc: Vec<u8> = encode_configurator(cd)
+                    let nm: u32 = intern_single_comp(mut st.world.components, COMP_CONFIGURATOR, enc.view_of())
+                    PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_CONFIGURATOR), nm, 1i64))
+                    flush_player_inv(mut st, pid, inv, now_tick)
+                    return true
+                }
+            }
+            PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_CONFIGURATOR), 0u32, 1i64))
+            flush_player_inv(mut st, pid, inv, now_tick)
+            open_player_session(mut st, pid, SCREEN_INV_CONFIGURATOR, bp, slot, .PlayerSlot { slot: slot }, false, now_tick)
+            return true
+        } else {
+            // Right-click in air finishes selection and reopens the configurator menu.
+            PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_CONFIGURATOR), 0u32, 1i64))
+            flush_player_inv(mut st, pid, inv, now_tick)
+            open_player_session(mut st, pid, SCREEN_INV_CONFIGURATOR, bp, slot, .PlayerSlot { slot: slot }, false, now_tick)
+            return true
+        }
+    }
+
+    let .Some(tp) = use_on else { return false }
+    if tp.dim != pdim || Pos3.center_dist_sqr(tp, ppos) >= 256.0f64 { return false }
+    let owner: Pos3 = match TsWorld.find_filter_owner(st.world, tp) {
+        .Some(o) => o,
+        .None => {
+            let sn: str = read_state_name_live(tp)
+            let bid: str = parse_block_state_id(sn)
+            if is_configurator_skip_id(bid, st.world.tags) { return false }
+            let is_mod_ok: bool = match TsWorld.kind_at(st.world, tp) {
+                .Some(k) => k == .Connector || k == .CableConnector || k == .CableConnectorFramed
+                    || k == .FilingCabinet || k == .OpenCrate || k == .Proxy || k == .Interface,
+                .None => false,
+            }
+            let is_van_ok: bool = vanilla_container_info(sn, FACE_DOWN).is_container
+            if !is_mod_ok && !is_van_ok { return false }
+            let bf: BlockFilter = BlockFilter.new(tp)
+            if is_vanilla_chest_id(bid) {
+                let (_c, partner_o, _sc) = provide { LiveTsRead(0u8) } { canonicalize_vanilla_chest(tp, sn) }
+                if partner_o is .Some(pp) {
+                    let _ = BlockFilter.add_connected(mut bf, pp)
+                }
+            }
+            st.world.block_filters.insert(tp, move bf)
+            st.world.dirty = true
+            tp
+        },
+    }
+    open_player_session(mut st, pid, SCREEN_INV_CONFIGURATOR, owner, slot, .PlayerSlot { slot: slot }, false, now_tick)
+    true
+}
+
+priv fn process_c2s_packet(mut st: TsLiveState, pid: u32, pkt: C2sPacket, now_tick: u64, seed: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    if !RateLimiter.allow(mut st.rate, pid, now_tick) { return }
+    let caller: CallerCtx = build_caller(pid, now_tick, seed)
+    let sess: PlayerSession = st.sessions.remove(pid) ?? PlayerSession.closed()
+    let inv: PlayerInv = read_player_inv(st, pid, sess.carried, now_tick)
+    let res: DispatchOutcome = provide { LiveTsRead(0u8), LiveTsWrite(0u8) } {
+        dispatch_c2s(mut st.world, mut sess, caller, mut inv, pkt)
+    }
+    sess.carried = inv.carried
+    flush_player_inv(mut st, pid, inv, now_tick)
+    if res.close_screen || sess.screen_id == SCREEN_NONE {
+        let _ = marrow.WorldWrite.close_screen(pid)
+        if st.local_screen_pid == pid {
+            st.local_screen_pid = 0u32
+            TsUiState.reset_screen(mut st.ui)
+        }
+    } else {
+        let pos: Pos3 = sess.pos
+        st.sessions.insert(pid, move sess)
+        if res.open_screen != 0u16 {
+            st.local_screen_pid = pid
+            TsUiState.reset_screen(mut st.ui)
+            let _ = marrow.WorldWrite.open_screen(pid, res.open_screen, pos.dim, pos.x, pos.y, pos.z)
+        }
+    }
+    sync_active_screen_cfg(st)
+    if !res.toast.is_empty() {
+        send_toast(mut st, pid, res.toast)
+    }
+    if st.world.dirty {
+        marrow.Save.mark_dirty()
+    }
+}
+
+priv fn flush_ui_outbox(mut st: TsLiveState) needs { marrow.Net } {
+    if st.ui.outbox.is_empty() { return }
+    let ch: u64 = marrow.channel_hash(CHAN_C2S)
+    for i in 0u64..st.ui.outbox.len() {
+        let raw: Vec<u8> = encode_c2s(st.ui.outbox[i])
+        let _ = marrow.Net.send_server(ch, raw.view_of())
+    }
+    st.ui.outbox.clear()
+}
+
+/// Initializes `tomsstorage` live state, configuration, and `.clot` recipe data.
+pub fn on_init() needs { marrow.Core, marrow.Data, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<TsStateBox>(new_live_box) else { return }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    sl[0u64].world.config = TsConfig.load()
+    ensure_host_data(mut sl[0u64])
+    marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "0")
+    marrow.Core.log(.Info, "tomsstorage ${MOD_VERSION} initialized (upstream ${UPSTREAM_VERSION})")
+}
+
+/// Reloads `tomsstorage.*` configuration keys.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    sl[0u64].world.config = TsConfig.load()
+}
+
+/// Refunds carried stacks, closes screens, unregisters `PortBus` endpoints, and destroys GPU handles.
+pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if marrow.state_try_claim<TsStateBox>() is .Ready { lease } {
+        let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+        let tick: u64 = marrow.Core.tick()
+        let pids: Vec<u32> = Vec.new<u32>()
+        let kv: [u32] = sl[0u64].sessions.keys_view()
+        for i in 0u64..kv.len() { pids.push(kv[i]) }
+        for i in 0u64..pids.len() { close_player_session(mut sl[0u64], pids[i], tick) }
+        for i in 0u64..sl[0u64].owned_ports.len() {
+            let op: OwnedPort = sl[0u64].owned_ports[i]
+            let _ = marrow.WorldWrite.port_unregister(op.pos.dim, op.pos.x, op.pos.y, op.pos.z, op.face, marrow.PORT_DOMAIN_ITEM)
+        }
+        sl[0u64].owned_ports.clear()
+        TsRenderCache.destroy(mut sl[0u64].render)
+        TsUiState.reset_screen(mut sl[0u64].ui)
+        marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "0")
+        marrow.state_release<TsStateBox>(move lease)
+    }
+    marrow.state_drop<TsStateBox>()
+}
+
+/// Loads persisted `TSAV` v1 world state and strictly clears any transient screen state (no ghost screens).
+pub fn on_world_load() -> bool needs { marrow.Core, marrow.Data, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<TsStateBox>(new_live_box) else { return false }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    sl[0u64].sessions = Map.new<u32, PlayerSession>()
+    sl[0u64].local_screen_pid = 0u32
+    sl[0u64].owned_ports.clear()
+    sl[0u64].last_block_change_seq = 0u64
+    TsUiState.reset_screen(mut sl[0u64].ui)
+    marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "0")
+    TsWorld.clear_world_data(mut sl[0u64].world)
+    sl[0u64].world.config = TsConfig.load()
+    ensure_host_data(mut sl[0u64])
+
+    let key: u64 = std.hash.xxh64(SAVE_KEY_NAME, 0u64)
+    let probe: [u8; 1] = [0u8; 1]
+    let total: i64 = marrow.Save.load_blob(key, mut probe[0u64..0u64])
+    if total <= 0i64 { return true }
+    if total.to_u64() > SAVE_MAX_BYTES {
+        marrow.Core.log(.Error, "tomsstorage: save blob exceeds max size (${total}); starting clean")
+        return false
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    if got != total {
+        marrow.Core.log(.Error, "tomsstorage: short read on save blob (${got}/${total})")
+        return false
+    }
+    match decode_world_save(buf.view_of(), mut sl[0u64].world) {
+        .Ok { .. } => {
+            sl[0u64].need_reintern_components = true
+            sl[0u64].need_resync_redstone = true
+            true
+        },
+        .Err { .. } => {
+            marrow.Core.log(.Error, "tomsstorage: corrupt or incompatible save blob rejected")
+            false
+        },
+    }
+}
+
+/// Saves persisted `TSAV` v1 world state.
+pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return false }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let raw: Vec<u8> = encode_world_save(sl[0u64].world)
+    let key: u64 = std.hash.xxh64(SAVE_KEY_NAME, 0u64)
+    if marrow.Save.save_blob(key, raw.view_of()) {
+        sl[0u64].world.dirty = false
+        true
+    } else {
+        marrow.Core.log(.Error, "tomsstorage: failed to write world save blob")
+        false
+    }
+}
+
+/// Refunds any carried stack and closes the session when a player disconnects.
+pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    close_player_session(mut sl[0u64], ev.player_id, marrow.Core.tick())
+}
+
+/// Marks topology dirty on chunk load.
+pub fn on_chunk_load() -> bool needs { marrow.Core } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return false }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    sl[0u64].world.topology_rev += 1u64
+    true
+}
+
+/// Marks topology dirty on chunk unload.
+pub fn on_chunk_unload() -> bool needs { marrow.Core } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return false }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    sl[0u64].world.topology_rev += 1u64
+    true
+}
+
+/// Server tick: loads host catalog/recipes/tags, re-interns components, drains `PortBus`,
+/// steps hoppers/emitters/connectors/beacons, validates open sessions, and checks broken vanilla filter hosts.
+pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<TsStateBox>(new_live_box) else { return 0u64 }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let tick: u64 = marrow.Core.tick()
+    sl[0u64].last_server_tick = tick
+    ensure_host_data(mut sl[0u64])
+
+    if sl[0u64].need_reintern_components {
+        sl[0u64].need_reintern_components = false
+        let ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(sl[0u64].world.components)
+        for i in 0u64..ids.len() {
+            let _ = push_meta_to_host(sl[0u64].world.components, ids[i])
+        }
+        let n: u64 = sl[0u64].world.nodes.len()
+        for i in 0u64..n {
+            let p: Pos3 = sl[0u64].world.nodes[i].pos
+            let k: BlockKind = sl[0u64].world.nodes[i].kind
+            sync_portbus_for_node(mut sl[0u64], p, k, true)
+        }
+    }
+    if sl[0u64].need_resync_redstone {
+        sl[0u64].need_resync_redstone = false
+        let rn: u64 = sl[0u64].world.nodes.len()
+        for i in 0u64..rn {
+            let rk: BlockKind = sl[0u64].world.nodes[i].kind
+            let rp: bool = sl[0u64].world.nodes[i].emitter.powered
+            if rk == .LevelEmitter && rp {
+                let p: Pos3 = sl[0u64].world.nodes[i].pos
+                marrow.WorldWrite.redstone_set(p.dim, p.x, p.y, p.z, 15u8)
+            }
+        }
+    }
+
+    // Drain any singleplayer UI packets queued in the same process if NetC2s hasn't picked them up yet,
+    // plus drain inbound C2S channel on tick as well.
+    let seed: u64 = marrow.Core.rng_seed()
+    let ch_c2s: u64 = marrow.channel_hash(CHAN_C2S)
+    let pbuf: Vec<u8> = Vec.filled<u8>(C2S_MAX_BYTES, 0u8)
+    let drained: u32 = 0u32
+    while drained < 64u32 {
+        let .Some((sender, plen)) = marrow.Net.recv(ch_c2s, mut pbuf.view_of_mut()) else { break }
+        drained += 1u32
+        if plen.to_u64() <= pbuf.len() {
+            if decode_c2s(pbuf.view_of()[0u64..plen.to_u64()]) is .Some(pkt) {
+                let pid: u32 = if sender != 0u32 { sender } else { local_player_id() }
+                process_c2s_packet(mut sl[0u64], pid, pkt, tick, seed)
+            }
+        }
+    }
+
+    // Watch `WorldRead.block_changes` to drop `BlockFilter` items if a vanilla chest is broken (see GAP-07).
+    if !sl[0u64].world.block_filters.is_empty() {
+        let changes: [marrow.BlockChange; 64] = [marrow.block_change_empty(); 64]
+        let cn: u32 = marrow.WorldRead.block_changes(sl[0u64].last_block_change_seq, mut changes)
+        for i in 0u64..cn.to_u64() {
+            let bc: marrow.BlockChange = changes[i]
+            if bc.seq > sl[0u64].last_block_change_seq { sl[0u64].last_block_change_seq = bc.seq }
+            if bc.state == 0u32 {
+                let bp: Pos3 = pos3(bc.dim, bc.x, bc.y, bc.z)
+                if sl[0u64].world.block_filters.contains(bp) {
+                    let fi: ItemStack = TsWorld.remove_block_filter(mut sl[0u64].world, bp)
+                    if !ItemStack.is_empty(fi) { drop_stack_safe(sl[0u64], bp, fi) }
+                    close_sessions_for_pos(mut sl[0u64], bp, tick)
+                }
+            }
+        }
+    }
+
+    // Also reconcile any `/setblock`-placed or removed tracked nodes cleanly when block_changes fires.
+    drain_owned_portbus_inputs(mut sl[0u64])
+
+    provide { LiveTsRead(0u8), LiveTsWrite(0u8) } {
+        step_world_tick(mut sl[0u64].world, tick)
+    }
+
+    // Validate open sessions and refresh terminal UI snapshot every 2 ticks.
+    let pids: Vec<u32> = Vec.new<u32>()
+    let kv: [u32] = sl[0u64].sessions.keys_view()
+    for i in 0u64..kv.len() { pids.push(kv[i]) }
+    for i in 0u64..pids.len() {
+        let pid: u32 = pids[i]
+        let valid: bool = false
+        let is_term: bool = false
+        let tpos: Pos3 = pos3(0i32, 0i32, 0i32, 0i32)
+        if sl[0u64].sessions.get_view(pid) is .Some(s) {
+            let caller: CallerCtx = build_caller(pid, tick, seed)
+            let inv: PlayerInv = read_player_inv(sl[0u64], pid, s.carried, tick)
+            valid = provide { LiveTsRead(0u8) } { is_session_valid(sl[0u64].world, s, caller, inv) }
+            is_term = s.screen_id == SCREEN_STORAGE_TERMINAL || s.screen_id == SCREEN_CRAFTING_TERMINAL
+            tpos = s.pos
+        }
+        if !valid {
+            close_player_session(mut sl[0u64], pid, tick)
+        } else if is_term && pid == sl[0u64].local_screen_pid && (tick % 2u64 == 0u64 || drained > 0u32) {
+            let (ents, usage) = provide { LiveTsRead(0u8) } {
+                let eps: Vec<MergedEndpoint> = terminal_endpoints(sl[0u64].world, tpos)
+                snapshot_endpoints(sl[0u64].world, eps.view_of())
+            }
+            sl[0u64].ui.cached_entries = move ents
+            sl[0u64].ui.cached_usage = usage
+        }
+    }
+
+    if sl[0u64].world.dirty {
+        marrow.Save.mark_dirty()
+    }
+    tick
+}
+
+/// Client tick: updates tick counter and flushes queued C2S packets.
+pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return false }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    sl[0u64].last_client_tick = marrow.Core.tick()
+    flush_ui_outbox(mut sl[0u64])
+    true
+}
+
+/// Handles two-step `Escape`, `E` screen close, and `B` open-terminal keybind.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+
+    let lpid: u32 = sl[0u64].local_screen_pid
+    let open_sid: u16 = if lpid != 0u32 {
+        match sl[0u64].sessions.get_view(lpid) {
+            .Some(s) => s.screen_id,
+            .None => SCREEN_NONE,
+        }
+    } else { SCREEN_NONE }
+    let open_rev: u32 = if lpid != 0u32 {
+        match sl[0u64].sessions.get_view(lpid) {
+            .Some(s) => s.screen_rev,
+            .None => 0u32,
+        }
+    } else { 0u32 }
+
+    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let esc_edge: bool = (esc_down && !sl[0u64].ui.prev_esc) || marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+    sl[0u64].ui.prev_esc = esc_down
+
+    let e_down: bool = marrow.Input.key_down(marrow.KEY_E)
+    let e_edge: bool = (e_down && !sl[0u64].ui.prev_e) || marrow.Input.key_just_pressed(marrow.KEY_E)
+    sl[0u64].ui.prev_e = e_down
+
+    let b_down: bool = marrow.Input.key_down(KEYBIND_OPEN_TERMINAL_DEFAULT)
+    let b_edge: bool = (b_down && !sl[0u64].ui.prev_b) || marrow.Input.key_just_pressed(KEYBIND_OPEN_TERMINAL_DEFAULT)
+    sl[0u64].ui.prev_b = b_down
+
+    if open_sid != SCREEN_NONE {
+        if esc_edge {
+            if sl[0u64].ui.search_popup_open {
+                sl[0u64].ui.search_popup_open = false
+            } else if sl[0u64].ui.text_focused {
+                // Two-step Escape: first press blurs focused text box.
+                sl[0u64].ui.request_blur = true
+                sl[0u64].ui.text_focused = false
+            } else {
+                sl[0u64].ui.outbox.push(C2sPacket { screen_id: open_sid, screen_rev: open_rev, body: .CloseScreen })
+            }
+        } else if e_edge && !sl[0u64].ui.text_focused {
+            sl[0u64].ui.outbox.push(C2sPacket { screen_id: open_sid, screen_rev: open_rev, body: .CloseScreen })
+        }
+    } else if b_edge && !marrow.Ui.gui_screen_open() {
+        // Default `B` keybind (Controls-screen rebinding awaits GAP-03).
+        sl[0u64].ui.outbox.push(C2sPacket { screen_id: 0u16, screen_rev: 0u32, body: .OpenTerminal })
+    }
+    flush_ui_outbox(mut sl[0u64])
+}
+
+/// Renders active `tomsstorage` GUI or in-game HUD overlays.
+pub fn on_hud_2d() -> bool needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return false }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+
+    let lpid: u32 = sl[0u64].local_screen_pid
+    let sess: PlayerSession = if lpid != 0u32 {
+        match sl[0u64].sessions.get_view(lpid) {
+            .Some(s) => PlayerSession {
+                player_id: s.player_id,
+                screen_id: s.screen_id,
+                screen_rev: s.screen_rev,
+                pos: s.pos,
+                locked_slot: s.locked_slot,
+                filter_host: s.filter_host,
+                tag_sample: s.tag_sample,
+                carried: s.carried,
+                wireless: s.wireless,
+            },
+            .None => PlayerSession.closed(),
+        }
+    } else {
+        PlayerSession.closed()
+    }
+    let pid: u32 = if sess.screen_id != SCREEN_NONE { sess.player_id } else { local_player_id() }
+    let inv: PlayerInv = read_player_inv(sl[0u64], pid, sess.carried, sl[0u64].last_server_tick)
+    let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    let held_main: ItemStack = if sel <= 8u32 { inv.slots[sel.to_u64()] } else { ItemStack.empty() }
+    let held_off: ItemStack = inv.slots[PLAYER_OFFHAND_SLOT.to_u64()]
+    let uuid: Uuid128 = match marrow.WorldRead.player_uuid(pid) {
+        .Some((hi, lo)) => Uuid128 { hi: hi, lo: lo },
+        .None => Uuid128 { hi: 0u64, lo: pid.to_u64() + 1u64 },
+    }
+    let van_open: bool = marrow.Ui.gui_screen_open()
+        || cfg_truthy(marrow.Core.cfg_get_str("ui.mc_pause_screen", ""))
+        || cfg_truthy(marrow.Core.cfg_get_str("ui.mc_container_screen", ""))
+    let hud_hidden: bool = cfg_truthy(marrow.Core.cfg_get_str("ui.hud_hidden", ""))
+
+    let now_ct: u64 = sl[0u64].last_client_tick
+    let ui_tmp: TsUiState = std.mem.replace<TsUiState>(mut sl[0u64].ui, TsUiState.new())
+    let drew: bool = render_hud_2d(
+        sl[0u64].world, sess, inv, uuid, held_main, held_off,
+        now_ct, van_open, hud_hidden, mut ui_tmp,
+    )
+    sl[0u64].ui = move ui_tmp
+    flush_ui_outbox(mut sl[0u64])
+    drew
+}
+
+/// Drains `tomsstorage:c2s` and (when our Crafting Terminal is open) `marrow:recipe_transfer`.
+pub fn on_net_c2s() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return 0u32 }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let tick: u64 = marrow.Core.tick()
+    let seed: u64 = marrow.Core.rng_seed()
+    let handled: u32 = 0u32
+
+    let ch_c2s: u64 = marrow.channel_hash(CHAN_C2S)
+    let buf: Vec<u8> = Vec.filled<u8>(C2S_MAX_BYTES, 0u8)
+    while handled < 64u32 {
+        let .Some((sender, plen)) = marrow.Net.recv(ch_c2s, mut buf.view_of_mut()) else { break }
+        handled += 1u32
+        if plen.to_u64() <= buf.len() {
+            if decode_c2s(buf.view_of()[0u64..plen.to_u64()]) is .Some(pkt) {
+                let pid: u32 = if sender != 0u32 { sender } else { local_player_id() }
+                process_c2s_packet(mut sl[0u64], pid, pkt, tick, seed)
+            }
+        }
+    }
+
+    // Only drain shared JEI recipe-transfer channel when a player has our Crafting Terminal open.
+    let has_ct: bool = false
+    let kv: [u32] = sl[0u64].sessions.keys_view()
+    for i in 0u64..kv.len() {
+        if sl[0u64].sessions.get_view(kv[i]) is .Some(s) {
+            if s.screen_id == SCREEN_CRAFTING_TERMINAL { has_ct = true }
+        }
+    }
+    if has_ct {
+        let ch_jei: u64 = marrow.channel_hash(CHAN_JEI_TRANSFER)
+        let ch_res: u64 = marrow.channel_hash(CHAN_JEI_TRANSFER_RESULT)
+        let jbuf: [u8; 128] = [0u8; 128]
+        while marrow.Net.recv(ch_jei, mut jbuf) is .Some((sender, plen)) {
+            if plen.to_u64() > 128u64 { continue }
+            let r: net.BitReader = net.BitReader.new(jbuf[0u64..plen.to_u64()])
+            try {
+                let pkt: net.JeiTransferC2sV2 = net.decode_jei_transfer_c2s_compat(mut r)?
+                let pid: u32 = if sender != 0u32 { sender } else { local_player_id() }
+                if sl[0u64].sessions.remove(pid) is .Some(sess0) {
+                    let sess: PlayerSession = move sess0
+                    let caller: CallerCtx = build_caller(pid, tick, seed)
+                    let inv: PlayerInv = read_player_inv(sl[0u64], pid, sess.carried, tick)
+                    let res: net.JeiTransferResultS2c = provide { LiveTsRead(0u8), LiveTsWrite(0u8) } {
+                        apply_jei_transfer(mut sl[0u64].world, sess, caller, mut inv, pkt)
+                    }
+                    sess.carried = inv.carried
+                    flush_player_inv(mut sl[0u64], pid, inv, tick)
+                    sl[0u64].sessions.insert(pid, move sess)
+                    let bw: net.BitWriter = net.BitWriter.with_capacity(net.JEI_TRANSFER_RESULT_S2C_BYTES)
+                    net.encode_jei_transfer_result_s2c(res, mut bw)
+                    let raw: Vec<u8> = net.BitWriter.finish(move bw)
+                    let _ = marrow.Net.send_player(pid, ch_res, raw.view_of())
+                    handled += 1u32
+                }
+            } catch {
+                _ => {},
+            }
+        }
+    }
+    handled
+}
+
+/// Drains `tomsstorage:s2c` toast messages on the client.
+pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return false }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let ch: u64 = marrow.channel_hash(CHAN_S2C)
+    let buf: [u8; 300] = [0u8; 300]
+    let any: bool = false
+    while marrow.Net.recv(ch, mut buf) is .Some((_sender, plen)) {
+        if plen.to_u64() <= 300u64 {
+            if decode_s2c_toast(buf[0u64..plen.to_u64()]) is .Some(msg) {
+                sl[0u64].ui.toast_text = move msg
+                sl[0u64].ui.toast_until_tick = sl[0u64].last_client_tick + 60u64
+                any = true
+            }
+        }
+    }
+    any
+}
+
+/// Tracks newly placed `toms_storage` blocks, restores `paint_state` from `meta_id`,
+/// flips `level_emitter` facing outward (`clickedFace`), and registers `PortBus` endpoints.
+pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<TsStateBox>(new_live_box) else { return false }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let pos: Pos3 = pos3(ev.dim, ev.x, ev.y, ev.z)
+    let .Some(kind) = block_kind_from_hash(ev.block_hash) else { return false }
+
+    let sn: str = read_state_name_live(pos)
+    let facing: u8 = face_from_name(parse_block_state_prop(sn, "facing")) ?? (
+        if ev.face < 6u8 { face_opposite(ev.face) } else { FACE_NORTH }
+    )
+    // Upstream LevelEmitterBlock.getStateForPlacement uses `ctx.getClickedFace()` (outward),
+    // whereas MarrowBlock BLK_FACE_CLICKED sets `getClickedFace().getOpposite()`.
+    if kind == .LevelEmitter && ev.face < 6u8 {
+        facing = ev.face
+        if marrow.WorldRead.block_state_id("toms_storage:level_emitter[facing=${face_name(facing)},powered=false]") is .Some(sid) {
+            marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, sid)
+        }
+    }
+    let pd: PaintData = lookup_paint_data(sl[0u64].world.components, ev.meta_id)
+    if !TsWorld.place_node(mut sl[0u64].world, pos, kind, facing, pd.state_name) {
+        return false
+    }
+    if kind == .BasicHopper {
+        let en: bool = marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) == 0u8
+        if TsWorld.node_idx(sl[0u64].world, pos) is .Some(ni) {
+            sl[0u64].world.nodes[ni].hopper.enabled = en
+        }
+        let act_s: str = if en { "true" } else { "false" }
+        if marrow.WorldRead.block_state_id("toms_storage:basic_inventory_hopper[active=${act_s},facing=${face_name(facing)}]") is .Some(sid) {
+            marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, sid)
+        }
+    } else if kind == .Connector {
+        provide { LiveTsRead(0u8) } { refresh_connector_interfaces(mut sl[0u64].world, pos) }
+    } else if BlockKind.is_cable_connector(kind) {
+        let target: Pos3 = Pos3.step(pos, facing)
+        let bl: i32 = provide { LiveTsRead(0u8) } { calc_beacon_level(sl[0u64].world, target) }
+        if TsWorld.node_idx(sl[0u64].world, pos) is .Some(ni) {
+            sl[0u64].world.nodes[ni].cable_conn.beacon_level = bl
+        }
+    }
+    sync_portbus_for_node(mut sl[0u64], pos, kind, true)
+    marrow.Save.mark_dirty()
+    true
+}
+
+/// Removes broken `toms_storage` blocks, closes affected screens (refunding cursor),
+/// drops crafting-grid/cabinet/hopper-filter/`BlockFilter` items, and preserves `paint_state`
+/// atomically with `Core.suppress_vanilla_drops()`.
+pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return false }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let pos: Pos3 = pos3(ev.dim, ev.x, ev.y, ev.z)
+    let tick: u64 = marrow.Core.tick()
+    let creative: bool = (ev.flags & EV_FLAG_CREATIVE) != 0u32
+
+    let kind_o: Option<BlockKind> = TsWorld.kind_at(sl[0u64].world, pos)
+    let paint: str = match TsWorld.node_idx(sl[0u64].world, pos) {
+        .Some(i) => sl[0u64].world.nodes[i].paint_state.clone(),
+        .None => "",
+    }
+    if kind_o.is_none() && !sl[0u64].world.block_filters.contains(pos) {
+        return false
+    }
+    close_sessions_for_pos(mut sl[0u64], pos, tick)
+    if kind_o is .Some(k) {
+        sync_portbus_for_node(mut sl[0u64], pos, k, false)
+        if k == .LevelEmitter {
+            marrow.WorldWrite.redstone_set(pos.dim, pos.x, pos.y, pos.z, 0u8)
+        }
+        // Preserve paint_state on the dropped item without duplicating the vanilla loot drop.
+        if !creative && !paint.is_empty() && BlockKind.is_paintable(k) && (ev.flags & EV_FLAG_COMMITTED) == 0u32 {
+            let mid: u32 = intern_paint_data(mut sl[0u64].world.components, paint, 0u32)
+            marrow.Core.suppress_vanilla_drops()
+            drop_stack_safe(sl[0u64], pos, ItemStack.new(ts_hash(BlockKind.path(k)), mid, 1i64))
+        }
+    }
+    let drops: Vec<ItemStack> = TsWorld.remove_node(mut sl[0u64].world, pos)
+    for i in 0u64..drops.len() {
+        drop_stack_safe(sl[0u64], pos, drops[i])
+    }
+    marrow.Save.mark_dirty()
+    true
+}
+
+/// Handles right-clicking any `toms_storage` block. Calls `Core.cancel_event()` whenever consumed.
+pub fn on_block_interact() -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<TsStateBox>(new_live_box) else { return false }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    ensure_host_data(mut sl[0u64])
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let pos: Pos3 = pos3(ev.dim, ev.x, ev.y, ev.z)
+    let pid: u32 = ev.player_id
+    let tick: u64 = marrow.Core.tick()
+    let sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
+    let creative: bool = (ev.flags & EV_FLAG_CREATIVE) != 0u32
+
+    // Auto-register a block if it was placed via `/setblock` without `setPlacedBy`.
+    if !sl[0u64].world.node_by_pos.contains(pos) {
+        if block_kind_from_hash(ev.block_hash) is .Some(bk) {
+            let sn: str = read_state_name_live(pos)
+            let f: u8 = face_from_name(parse_block_state_prop(sn, "facing")) ?? FACE_NORTH
+            let _ = TsWorld.place_node(mut sl[0u64].world, pos, bk, f, "")
+            sync_portbus_for_node(mut sl[0u64], pos, bk, true)
+        }
+    }
+    let .Some(ni) = TsWorld.node_idx(sl[0u64].world, pos) else { return false }
+    let kind: BlockKind = sl[0u64].world.nodes[ni].kind
+    let facing: u8 = sl[0u64].world.nodes[ni].facing
+
+    // Tool-first actions on mod blocks: Paint Kit, Inventory Configurator, Adv Wireless bind, Axe scrape.
+    if ev.item_hash == ts_hash(ITM_PAINT_KIT) {
+        if handle_paint_kit_use(mut sl[0u64], ev, pos, sneaking, creative, tick) {
+            marrow.Core.cancel_event()
+            return true
+        }
+    }
+    if ev.item_hash == ts_hash(ITM_CONFIGURATOR) {
+        if handle_configurator_use(mut sl[0u64], pid, ev.hand, .Some(pos), sneaking, tick) {
+            marrow.Core.cancel_event()
+            return true
+        }
+    }
+    if ev.item_hash == ts_hash(ITM_ADV_WIRELESS_TERMINAL) && sneaking && BlockKind.is_terminal(kind) {
+        let slot: u16 = held_slot_for(pid, ev.hand)
+        let inv: PlayerInv = read_player_inv(sl[0u64], pid, ItemStack.empty(), tick)
+        let enc: Vec<u8> = encode_bound_pos(pos)
+        let nm: u32 = intern_single_comp(mut sl[0u64].world.components, COMP_BOUND_POS, enc.view_of())
+        PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_ADV_WIRELESS_TERMINAL), nm, 1i64))
+        flush_player_inv(mut sl[0u64], pid, inv, tick)
+        sl[0u64].world.dirty = true
+        marrow.Save.mark_dirty()
+        send_toast(mut sl[0u64], pid, "Bound Advanced Wireless Terminal")
+        marrow.Core.cancel_event()
+        return true
+    }
+    if BlockKind.is_paintable(kind) && !sl[0u64].world.nodes[ni].paint_state.is_empty() && is_axe_item(ev.item_hash, sl[0u64].world.tags) {
+        sl[0u64].world.nodes[ni].paint_state = ""
+        sl[0u64].world.dirty = true
+        marrow.WorldWrite.mark_section_dirty(pos.dim, pos.x >> 4i32, pos.y >> 4i32, pos.z >> 4i32)
+        marrow.WorldWrite.play_sound(
+            mc_hash("item.axe.strip"), 0u64, pos.dim,
+            marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 },
+            1.0f32, 1.0f32, 0u16,
+        )
+        marrow.Save.mark_dirty()
+        marrow.Core.cancel_event()
+        return true
+    }
+
+    // Ignore offhand duplicate when interacting with normal block GUIs while sneaking with a block item.
+    if sneaking && ev.item_hash != 0u64 && kind != .BasicHopper {
+        return false
+    }
+
+    if kind == .Connector {
+        let usage: UsageInfo = provide { LiveTsRead(0u8) } {
+            refresh_connector_interfaces(mut sl[0u64].world, pos)
+            let eps: Vec<MergedEndpoint> = build_connector_network(sl[0u64].world, pos)
+            let (_e, u) = snapshot_endpoints(sl[0u64].world, eps.view_of())
+            u
+        }
+        send_toast(mut sl[0u64], pid, "Inventory Connector: ${usage.free_slots} free/${usage.all_slots} slots (in ${usage.inventories} inventories).")
+        marrow.Core.cancel_event()
+        return true
+    }
+    if BlockKind.is_terminal(kind) {
+        let caller: CallerCtx = build_caller(pid, tick, marrow.Core.rng_seed())
+        let inv: PlayerInv = read_player_inv(sl[0u64], pid, ItemStack.empty(), tick)
+        let ok: bool = provide { LiveTsRead(0u8) } { can_interact_terminal(sl[0u64].world, pos, caller, inv, false) }
+        if ok {
+            if kind == .CraftingTerminal { refresh_terminal_craft_result(mut sl[0u64].world, pos) }
+            let sid: u16 = if kind == .CraftingTerminal { SCREEN_CRAFTING_TERMINAL } else { SCREEN_STORAGE_TERMINAL }
+            open_player_session(mut sl[0u64], pid, sid, pos, NO_SLOT, .PlayerSlot { slot: NO_SLOT }, false, tick)
+            let (ents, usage) = provide { LiveTsRead(0u8) } {
+                let eps: Vec<MergedEndpoint> = terminal_endpoints(sl[0u64].world, pos)
+                snapshot_endpoints(sl[0u64].world, eps.view_of())
+            }
+            sl[0u64].ui.cached_entries = move ents
+            sl[0u64].ui.cached_usage = usage
+        } else {
+            send_toast(mut sl[0u64], pid, "Terminal out of range")
+        }
+        marrow.Core.cancel_event()
+        return true
+    }
+    if kind == .LevelEmitter {
+        open_player_session(mut sl[0u64], pid, SCREEN_LEVEL_EMITTER, pos, NO_SLOT, .PlayerSlot { slot: NO_SLOT }, false, tick)
+        marrow.Core.cancel_event()
+        return true
+    }
+    if kind == .FilingCabinet {
+        open_player_session(mut sl[0u64], pid, SCREEN_FILING_CABINET, pos, NO_SLOT, .PlayerSlot { slot: NO_SLOT }, false, tick)
+        marrow.Core.cancel_event()
+        return true
+    }
+    if BlockKind.is_cable_connector(kind) {
+        let target: Pos3 = Pos3.step(pos, facing)
+        let bl: i32 = provide { LiveTsRead(0u8) } { calc_beacon_level(sl[0u64].world, target) }
+        sl[0u64].world.nodes[ni].cable_conn.beacon_level = bl
+        if bl >= 0i32 {
+            let caller: CallerCtx = build_caller(pid, tick, marrow.Core.rng_seed())
+            let ch: Uuid128 = sl[0u64].world.nodes[ni].cable_conn.channel
+            let allowed: bool = if Uuid128.is_nil(ch) { true } else {
+                match RemoteConnections.find_idx(sl[0u64].world.remote, ch) {
+                    .Some(ci) => LinkChannel.can_access(sl[0u64].world.remote.channels[ci], caller.uuid),
+                    .None => true,
+                }
+            }
+            if allowed {
+                open_player_session(mut sl[0u64], pid, SCREEN_INVENTORY_LINK, pos, NO_SLOT, .PlayerSlot { slot: NO_SLOT }, false, tick)
+            } else {
+                send_toast(mut sl[0u64], pid, "Access Denied")
+            }
+            marrow.Core.cancel_event()
+            return true
+        }
+        return false
+    }
+    if kind == .BasicHopper {
+        let slot: u16 = held_slot_for(pid, ev.hand)
+        let inv: PlayerInv = read_player_inv(sl[0u64], pid, ItemStack.empty(), tick)
+        let held: ItemStack = inv.slots[slot.to_u64()]
+        let old_f: ItemStack = sl[0u64].world.nodes[ni].hopper.filter
+        if !ItemStack.is_empty(held) {
+            if !ItemStack.is_empty(old_f) && is_filter_item_hash(old_f.key.hash) {
+                drop_stack_safe(sl[0u64], pos, old_f)
+            }
+            let new_f: ItemStack = ItemStack.new(held.key.hash, held.key.meta_id, 1i64)
+            sl[0u64].world.nodes[ni].hopper.filter = new_f
+            if is_filter_item_hash(held.key.hash) {
+                PlayerInv.set(mut inv, slot.to_u64(), ItemStack.empty())
+                flush_player_inv(mut sl[0u64], pid, inv, tick)
+            }
+            sl[0u64].world.dirty = true
+            marrow.Save.mark_dirty()
+            send_toast(mut sl[0u64], pid, "Filter: ${ItemCatalog.name_of(sl[0u64].world.catalog, new_f.key.hash)}")
+        } else if sneaking {
+            if !ItemStack.is_empty(old_f) && is_filter_item_hash(old_f.key.hash) {
+                let rem: ItemStack = PlayerInv.insert_main(mut inv, old_f, sl[0u64].world.catalog, true, NO_SLOT, false)
+                flush_player_inv(mut sl[0u64], pid, inv, tick)
+                if !ItemStack.is_empty(rem) { drop_stack_safe(sl[0u64], pos, rem) }
+            }
+            sl[0u64].world.nodes[ni].hopper.filter = ItemStack.empty()
+            sl[0u64].world.dirty = true
+            marrow.Save.mark_dirty()
+            send_toast(mut sl[0u64], pid, "Filter: Empty")
+        } else {
+            let nm: str = if ItemStack.is_empty(old_f) { "Empty" } else { ItemCatalog.name_of(sl[0u64].world.catalog, old_f.key.hash) }
+            send_toast(mut sl[0u64], pid, "Filter: ${nm}")
+        }
+        marrow.Core.cancel_event()
+        return true
+    }
+    false
+}
+
+/// Handles `MarrowItem.useOn` (including on vanilla blocks) and `MarrowItem.use` (in-air).
+pub fn on_item_action() -> u16 needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<TsStateBox>(new_live_box) else { return 0u16 }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    ensure_host_data(mut sl[0u64])
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if (ev.flags & marrow.EV_FLAG_ENTITY_INTERACT) != 0u32 { return 0u16 }
+    let pid: u32 = ev.player_id
+    let tick: u64 = marrow.Core.tick()
+    let sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
+    let creative: bool = (ev.flags & EV_FLAG_CREATIVE) != 0u32
+    let on_block: bool = ev.block_state_id != 0u32 && ev.face < 6u8
+    let pos: Pos3 = pos3(ev.dim, ev.x, ev.y, ev.z)
+    let slot: u16 = held_slot_for(pid, ev.hand)
+
+    if ev.item_hash == ts_hash(ITM_PAINT_KIT) && on_block {
+        if handle_paint_kit_use(mut sl[0u64], ev, pos, sneaking, creative, tick) {
+            marrow.Core.cancel_event()
+            return 1u16
+        }
+        return 0u16
+    }
+    if ev.item_hash == ts_hash(ITM_CONFIGURATOR) {
+        let uo: Option<Pos3> = if on_block { .Some(pos) } else { .None }
+        if handle_configurator_use(mut sl[0u64], pid, ev.hand, uo, sneaking, tick) {
+            marrow.Core.cancel_event()
+            return SCREEN_INV_CONFIGURATOR
+        }
+        return 0u16
+    }
+    if ev.item_hash == ts_hash(ITM_ITEM_FILTER) {
+        open_player_session(mut sl[0u64], pid, SCREEN_ITEM_FILTER, pos, slot, .PlayerSlot { slot: slot }, false, tick)
+        marrow.Core.cancel_event()
+        return SCREEN_ITEM_FILTER
+    }
+    if ev.item_hash == ts_hash(ITM_TAG_FILTER) {
+        open_player_session(mut sl[0u64], pid, SCREEN_TAG_FILTER, pos, slot, .PlayerSlot { slot: slot }, false, tick)
+        marrow.Core.cancel_event()
+        return SCREEN_TAG_FILTER
+    }
+    if ev.item_hash == ts_hash(ITM_WIRELESS_TERMINAL) {
+        let .Some((ppos, yaw, pitch)) = marrow.WorldRead.player_pose(pid) else { return 0u16 }
+        let eye: marrow.Vec3d = marrow.Vec3d { x: ppos.x, y: ppos.y + 1.62f64, z: ppos.z }
+        let dir: marrow.Vec3d = look_dir(yaw, pitch)
+        let range: f32 = sl[0u64].world.config.wireless_range.to_f32()
+        if marrow.WorldRead.raycast_shapes(ev.dim, eye, dir, range, marrow.RAYCAST_OUTLINE | marrow.RAYCAST_HIT_FLUIDS) is .Some(hit) {
+            let hp: Pos3 = pos3(hit.dim, hit.x, hit.y, hit.z)
+            if TsWorld.kind_at(sl[0u64].world, hp) is .Some(k) {
+                if BlockKind.is_terminal(k) {
+                    let caller: CallerCtx = build_caller(pid, tick, marrow.Core.rng_seed())
+                    let inv: PlayerInv = read_player_inv(sl[0u64], pid, ItemStack.empty(), tick)
+                    if provide { LiveTsRead(0u8) } { can_interact_terminal(sl[0u64].world, hp, caller, inv, false) } {
+                        if k == .CraftingTerminal { refresh_terminal_craft_result(mut sl[0u64].world, hp) }
+                        let sid: u16 = if k == .CraftingTerminal { SCREEN_CRAFTING_TERMINAL } else { SCREEN_STORAGE_TERMINAL }
+                        open_player_session(mut sl[0u64], pid, sid, hp, NO_SLOT, .PlayerSlot { slot: NO_SLOT }, true, tick)
+                        let (ents, usage) = provide { LiveTsRead(0u8) } {
+                            let eps: Vec<MergedEndpoint> = terminal_endpoints(sl[0u64].world, hp)
+                            snapshot_endpoints(sl[0u64].world, eps.view_of())
+                        }
+                        sl[0u64].ui.cached_entries = move ents
+                        sl[0u64].ui.cached_usage = usage
+                        marrow.Core.cancel_event()
+                        return sid
+                    }
+                }
+            }
+        }
+        return 0u16
+    }
+    if ev.item_hash == ts_hash(ITM_ADV_WIRELESS_TERMINAL) {
+        if on_block && sneaking {
+            if TsWorld.kind_at(sl[0u64].world, pos) is .Some(k) {
+                if BlockKind.is_terminal(k) {
+                    let inv: PlayerInv = read_player_inv(sl[0u64], pid, ItemStack.empty(), tick)
+                    let enc: Vec<u8> = encode_bound_pos(pos)
+                    let nm: u32 = intern_single_comp(mut sl[0u64].world.components, COMP_BOUND_POS, enc.view_of())
+                    PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_ADV_WIRELESS_TERMINAL), nm, 1i64))
+                    flush_player_inv(mut sl[0u64], pid, inv, tick)
+                    sl[0u64].world.dirty = true
+                    marrow.Save.mark_dirty()
+                    send_toast(mut sl[0u64], pid, "Bound Advanced Wireless Terminal")
+                    marrow.Core.cancel_event()
+                    return 1u16
+                }
+            }
+            return 0u16
+        }
+        let inv: PlayerInv = read_player_inv(sl[0u64], pid, ItemStack.empty(), tick)
+        let held: ItemStack = inv.slots[slot.to_u64()]
+        let .Some(bp) = lookup_bound_pos(sl[0u64].world.components, held.key.meta_id) else { return 0u16 }
+        if !marrow.WorldRead.is_loaded(bp.dim, bp.x >> 4i32, bp.z >> 4i32) {
+            send_toast(mut sl[0u64], pid, "Terminal out of range (Not Loaded)")
+            marrow.Core.cancel_event()
+            return 0u16
+        }
+        let .Some(k) = TsWorld.kind_at(sl[0u64].world, bp) else {
+            send_toast(mut sl[0u64], pid, "Invalid block")
+            marrow.Core.cancel_event()
+            return 0u16
+        }
+        if !BlockKind.is_terminal(k) {
+            send_toast(mut sl[0u64], pid, "Invalid block")
+            marrow.Core.cancel_event()
+            return 0u16
+        }
+        let caller: CallerCtx = build_caller(pid, tick, marrow.Core.rng_seed())
+        if !provide { LiveTsRead(0u8) } { can_interact_terminal(sl[0u64].world, bp, caller, inv, false) } {
+            send_toast(mut sl[0u64], pid, "Terminal out of range")
+            marrow.Core.cancel_event()
+            return 0u16
+        }
+        if k == .CraftingTerminal { refresh_terminal_craft_result(mut sl[0u64].world, bp) }
+        let sid: u16 = if k == .CraftingTerminal { SCREEN_CRAFTING_TERMINAL } else { SCREEN_STORAGE_TERMINAL }
+        open_player_session(mut sl[0u64], pid, sid, bp, NO_SLOT, .PlayerSlot { slot: NO_SLOT }, true, tick)
+        let (ents, usage) = provide { LiveTsRead(0u8) } {
+            let eps: Vec<MergedEndpoint> = terminal_endpoints(sl[0u64].world, bp)
+            snapshot_endpoints(sl[0u64].world, eps.view_of())
+        }
+        sl[0u64].ui.cached_entries = move ents
+        sl[0u64].ui.cached_usage = usage
+        marrow.Core.cancel_event()
+        return sid
+    }
+    0u16
+}
+
+/// Submits dynamic 6-way cable meshes and wireframe highlights.
+pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.Gpu, marrow.Assets, marrow.WorldRead } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return 0u32 }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let pid: u32 = local_player_id()
+    let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    let hm: ItemStack = if sel <= 8u32 {
+        ItemCatalog.stack_from_handle(sl[0u64].world.catalog, marrow.WorldRead.player_slot_get(pid, sel.to_u16()))
+    } else { ItemStack.empty() }
+    let ho: ItemStack = ItemCatalog.stack_from_handle(sl[0u64].world.catalog, marrow.WorldRead.player_slot_get(pid, PLAYER_OFFHAND_SLOT))
+    let wt_h: u64 = ts_hash(ITM_WIRELESS_TERMINAL)
+    let wt_target: Option<Pos3> = if hm.key.hash == wt_h || ho.key.hash == wt_h {
+        let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+        let dir: marrow.Vec3d = look_dir(cam.yaw, cam.pitch)
+        let eye: marrow.Vec3d = marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z }
+        match marrow.WorldRead.raycast_shapes(cam.dim, eye, dir, sl[0u64].world.config.wireless_range.to_f32(), marrow.RAYCAST_OUTLINE | marrow.RAYCAST_HIT_FLUIDS) {
+            .Some(hit) => {
+                let hp: Pos3 = pos3(hit.dim, hit.x, hit.y, hit.z)
+                match TsWorld.kind_at(sl[0u64].world, hp) {
+                    .Some(k) => if BlockKind.is_terminal(k) { .Some(hp) } else { .None },
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        }
+    } else { .None }
+    let rc_tmp: TsRenderCache = std.mem.replace<TsRenderCache>(mut sl[0u64].render, TsRenderCache.new())
+    let draws: u32 = submit_world_render(mut rc_tmp, sl[0u64].world, hm, ho, wt_target)
+    sl[0u64].render = move rc_tmp
+    draws
+}

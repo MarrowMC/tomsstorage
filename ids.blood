@@ -1,0 +1,951 @@
+namespace tomsstorage
+
+/// Canonical Marrow mod ID and Blood package name (no underscore per registry ID rules).
+pub const MOD_ID: str = "tomsstorage"
+
+/// Canonical Minecraft resource namespace preserved verbatim from upstream.
+pub const RES_NS: str = "toms_storage"
+
+/// Creative tab path (`toms_storage:tab`).
+pub const TAB_PATH: str = "tab"
+
+/// Creative tab translation key.
+pub const TAB_TITLE_KEY: str = "itemGroup.toms_storage.tab"
+
+/// Keybind path (`toms_storage:open_terminal`).
+pub const KEYBIND_OPEN_TERMINAL_PATH: str = "open_terminal"
+
+/// Keybind category matching vanilla `KeyMapping.Category.GAMEPLAY`.
+pub const KEYBIND_CATEGORY_GAMEPLAY: str = "key.categories.gameplay"
+
+/// Default GLFW keycode for `key.toms_storage.open_terminal` (`B`).
+pub const KEYBIND_OPEN_TERMINAL_DEFAULT: u32 = marrow.KEY_B
+
+/// Transient runtime config key reporting the active screen ID (never persisted).
+pub const CFG_ACTIVE_SCREEN: str = "tomsstorage.__active_screen"
+
+/// World save blob key identifier (`xxh64("tomsstorage:world_v1", 0)`).
+pub const SAVE_KEY_NAME: str = "tomsstorage:world_v1"
+
+/// Client-to-server mod channel.
+pub const CHAN_C2S: str = "tomsstorage:c2s"
+
+/// Server-to-client mod channel.
+pub const CHAN_S2C: str = "tomsstorage:s2c"
+
+/// Shared Marrow JEI recipe-transfer C2S channel.
+pub const CHAN_JEI_TRANSFER: str = "marrow:recipe_transfer"
+
+/// Shared Marrow JEI recipe-transfer result S2C channel.
+pub const CHAN_JEI_TRANSFER_RESULT: str = "marrow:jei_transfer_result"
+
+/// Shared Marrow JEI ghost-ingredient C2S channel.
+pub const CHAN_JEI_GHOST_SET: str = "marrow:ghost_set"
+
+/// Host config key holding lowercase hex of `VCAT` v1 catalog.
+pub const CFG_VCAT_HEX: str = "ui.vanilla_catalog_vcat_hex"
+
+/// Host config key holding lowercase hex of `MRC2` v2 vanilla recipes.
+pub const CFG_VANILLA_RECIPES_HEX: str = "ui.vanilla_recipes_mrc2_hex"
+
+/// Host config key holding lowercase hex of `MTAG` v1 vanilla tags.
+pub const CFG_VANILLA_TAGS_HEX: str = "ui.vanilla_tags_mtag_hex"
+
+/// Screen ID: no screen open.
+pub const SCREEN_NONE: u16 = 0u16
+/// Screen ID: Storage Terminal.
+pub const SCREEN_STORAGE_TERMINAL: u16 = 0x5401u16
+/// Screen ID: Crafting Terminal.
+pub const SCREEN_CRAFTING_TERMINAL: u16 = 0x5402u16
+/// Screen ID: Level Emitter.
+pub const SCREEN_LEVEL_EMITTER: u16 = 0x5403u16
+/// Screen ID: Inventory Link (beacon-attached Cable Connector).
+pub const SCREEN_INVENTORY_LINK: u16 = 0x5404u16
+/// Screen ID: Item Filter (3x3 phantom grid).
+pub const SCREEN_ITEM_FILTER: u16 = 0x5405u16
+/// Screen ID: Tag Item Filter.
+pub const SCREEN_TAG_FILTER: u16 = 0x5406u16
+/// Screen ID: Inventory Configurator.
+pub const SCREEN_INV_CONFIGURATOR: u16 = 0x5407u16
+/// Screen ID: Filing Cabinet.
+pub const SCREEN_FILING_CABINET: u16 = 0x5408u16
+
+/// Canonical 6-way face indices matching Minecraft `Direction.get3DDataValue()`.
+pub const FACE_DOWN: u8 = 0u8
+/// Up face (`+Y`).
+pub const FACE_UP: u8 = 1u8
+/// North face (`-Z`).
+pub const FACE_NORTH: u8 = 2u8
+/// South face (`+Z`).
+pub const FACE_SOUTH: u8 = 3u8
+/// West face (`-X`).
+pub const FACE_WEST: u8 = 4u8
+/// East face (`+X`).
+pub const FACE_EAST: u8 = 5u8
+/// Unsided face sentinel matching `PortMirrorContainer.FACE_NONE`.
+pub const FACE_NONE: u8 = 255u8
+
+/// Invalid/poisoned `meta_id` sentinel matching `ComponentInternBridge.META_ID_INVALID`.
+pub const META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+
+/// `EventContext.flags` bit 0: player is sneaking.
+pub const EV_FLAG_SNEAKING: u32 = 1u32 << 0u32
+/// `EventContext.flags` bit 1: offhand interaction.
+pub const EV_FLAG_OFFHAND: u32 = 1u32 << 1u32
+/// `EventContext.flags` bit 2: player is in creative mode.
+pub const EV_FLAG_CREATIVE: u32 = 1u32 << 2u32
+/// `EventContext.flags` bit 3: committed/passive block removal.
+pub const EV_FLAG_COMMITTED: u32 = 1u32 << 3u32
+
+/// Number of player inventory slots mirrored (`0..9` hotbar, `9..36` main, `36..40` armor, `40` offhand).
+pub const PLAYER_INV_SLOTS: u64 = 41u64
+/// Player offhand slot index.
+pub const PLAYER_OFFHAND_SLOT: u16 = 40u16
+/// Sentinel slot meaning no slot is locked.
+pub const NO_SLOT: u16 = 0xFFFFu16
+
+/// Filing Cabinet slot capacity matching upstream (`512`).
+pub const FILING_CABINET_SLOTS: u64 = 512u64
+/// Filing Cabinet visible row count (`5` rows of `9` = `45` slots).
+pub const FILING_CABINET_ROWS: u32 = 5u32
+/// Paint Kit maximum durability matching upstream (`100`).
+pub const PAINT_KIT_DURABILITY: u32 = 100u32
+/// Maximum proxy-to-proxy resolution hops before aborting as a cycle.
+pub const MAX_PROXY_DEPTH: u32 = 16u32
+/// Maximum total blocks registered in one `TsWorld` (defensive cap).
+pub const MAX_WORLD_NODES: u64 = 65_536u64
+/// Maximum tags stored inside a single `TagItemFilter`.
+pub const MAX_TAG_FILTER_TAGS: u64 = 64u64
+/// Maximum UTF-8 bytes of one tag identifier string.
+pub const MAX_TAG_ID_BYTES: u64 = 128u64
+/// Maximum UTF-8 bytes of a terminal search query.
+pub const MAX_SEARCH_BYTES: u64 = 100u64
+/// Maximum UTF-8 bytes of an Inventory Link channel name.
+pub const MAX_CHANNEL_NAME_BYTES: u64 = 50u64
+/// Maximum Inventory Link channels stored per world.
+pub const MAX_LINK_CHANNELS: u64 = 1024u64
+/// Maximum connected blocks in a single `BlockFilter` multiblock group.
+pub const MAX_FILTER_CONNECTED: u64 = 256u64
+/// Maximum vanilla container slots scanned per port (double chest = 54).
+pub const MAX_VANILLA_SCAN_SLOTS: u16 = 54u16
+
+/// Terminal `modes` bitmask: control mode (`0..2`).
+pub const MODE_CTRL_MASK: u32 = 0x0Fu32
+/// Terminal `modes` bit: tall/auto row mode.
+pub const MODE_TALL: u32 = 0x10u32
+/// Crafting Terminal `modes` bit: pull missing refill items from player inventory.
+pub const MODE_PULL_PLAYER: u32 = 0x20u32
+
+/// Terminal `sorting` bitmask: `SortType` ordinal (`0..5`).
+pub const SORT_TYPE_MASK: u32 = 0xFFu32
+/// Terminal `sorting` bit: reverse sort direction (ascending when set).
+pub const SORT_REVERSE: u32 = 0x100u32
+/// Terminal `sorting` bit: disable ghost/freeze-while-Shift mode when set (default enabled = 0).
+pub const SORT_NO_GHOST: u32 = 0x200u32
+
+/// Terminal `search_type` bit: auto-focus search box on open.
+pub const SEARCH_AUTO: u32 = 1u32
+/// Terminal `search_type` bit: keep last search query across opens.
+pub const SEARCH_KEEP: u32 = 2u32
+/// Terminal `search_type` bit: sync search query with JEI.
+pub const SEARCH_SYNC: u32 = 4u32
+/// Terminal `search_type` bit: disable smart JEI search when set (upstream convention).
+pub const SEARCH_NO_SMART: u32 = 8u32
+
+/// Upstream block path constants (15 blocks total).
+pub const BLK_CONNECTOR: str = "inventory_connector"
+/// Storage Terminal block path.
+pub const BLK_STORAGE_TERMINAL: str = "storage_terminal"
+/// Crafting Terminal block path.
+pub const BLK_CRAFTING_TERMINAL: str = "crafting_terminal"
+/// Open Crate block path.
+pub const BLK_OPEN_CRATE: str = "open_crate"
+/// Inventory Trim block path.
+pub const BLK_TRIM: str = "trim"
+/// Painted Trim block path (hidden from creative tab).
+pub const BLK_PAINTED_TRIM: str = "painted_trim"
+/// Level Emitter block path.
+pub const BLK_LEVEL_EMITTER: str = "level_emitter"
+/// Inventory Cable block path.
+pub const BLK_CABLE: str = "inventory_cable"
+/// Framed Inventory Cable block path.
+pub const BLK_CABLE_FRAMED: str = "inventory_cable_framed"
+/// Basic Inventory Hopper block path.
+pub const BLK_BASIC_HOPPER: str = "basic_inventory_hopper"
+/// Inventory Interface block path.
+pub const BLK_INTERFACE: str = "inventory_interface"
+/// Filing Cabinet block path.
+pub const BLK_FILING_CABINET: str = "filing_cabinet"
+/// Inventory Cable Connector block path.
+pub const BLK_CABLE_CONNECTOR: str = "inventory_cable_connector"
+/// Framed Inventory Cable Connector block path.
+pub const BLK_CABLE_CONNECTOR_FRAMED: str = "inventory_cable_connector_framed"
+/// Inventory Proxy block path.
+pub const BLK_PROXY: str = "inventory_proxy"
+
+/// Upstream standalone item path constants (7 items total).
+pub const ITM_PAINT_KIT: str = "paint_kit"
+/// Wireless Terminal item path.
+pub const ITM_WIRELESS_TERMINAL: str = "wireless_terminal"
+/// Advanced Wireless Terminal item path.
+pub const ITM_ADV_WIRELESS_TERMINAL: str = "adv_wireless_terminal"
+/// Item Filter item path.
+pub const ITM_ITEM_FILTER: str = "item_filter"
+/// Polymorphic Item Filter item path.
+pub const ITM_POLY_FILTER: str = "polymorphic_item_filter"
+/// Tag Item Filter item path.
+pub const ITM_TAG_FILTER: str = "tag_item_filter"
+/// Inventory Configurator item path.
+pub const ITM_CONFIGURATOR: str = "inventory_configurator"
+
+/// Total number of blocks registered by `tomsstorage`.
+pub const BLOCK_COUNT: u32 = 15u32
+/// Total number of items (15 block-items + 7 standalone items) registered by `tomsstorage`.
+pub const ITEM_COUNT: u32 = 22u32
+
+/// Discriminant for the 15 registered `toms_storage` blocks.
+@derive(Copy, Eq, Hash)
+pub enum BlockKind {
+    /// `toms_storage:inventory_connector`
+    Connector
+    /// `toms_storage:storage_terminal`
+    StorageTerminal
+    /// `toms_storage:crafting_terminal`
+    CraftingTerminal
+    /// `toms_storage:open_crate`
+    OpenCrate
+    /// `toms_storage:trim`
+    Trim
+    /// `toms_storage:painted_trim`
+    PaintedTrim
+    /// `toms_storage:level_emitter`
+    LevelEmitter
+    /// `toms_storage:inventory_cable`
+    Cable
+    /// `toms_storage:inventory_cable_framed`
+    CableFramed
+    /// `toms_storage:basic_inventory_hopper`
+    BasicHopper
+    /// `toms_storage:inventory_interface`
+    Interface
+    /// `toms_storage:filing_cabinet`
+    FilingCabinet
+    /// `toms_storage:inventory_cable_connector`
+    CableConnector
+    /// `toms_storage:inventory_cable_connector_framed`
+    CableConnectorFramed
+    /// `toms_storage:inventory_proxy`
+    Proxy
+}
+
+/// Converts a `BlockKind` to its compact wire/save tag (`0..=14`).
+@budget(max_heap_allocs: 0)
+pub fn BlockKind.to_u8(k: BlockKind) -> u8 {
+    match k {
+        .Connector => 0u8,
+        .StorageTerminal => 1u8,
+        .CraftingTerminal => 2u8,
+        .OpenCrate => 3u8,
+        .Trim => 4u8,
+        .PaintedTrim => 5u8,
+        .LevelEmitter => 6u8,
+        .Cable => 7u8,
+        .CableFramed => 8u8,
+        .BasicHopper => 9u8,
+        .Interface => 10u8,
+        .FilingCabinet => 11u8,
+        .CableConnector => 12u8,
+        .CableConnectorFramed => 13u8,
+        .Proxy => 14u8,
+    }
+}
+
+/// Decodes a `BlockKind` from its compact wire/save tag (`0..=14`).
+@budget(max_heap_allocs: 0)
+pub fn BlockKind.from_u8(v: u8) -> Option<BlockKind> {
+    match v {
+        0u8 => .Some(.Connector),
+        1u8 => .Some(.StorageTerminal),
+        2u8 => .Some(.CraftingTerminal),
+        3u8 => .Some(.OpenCrate),
+        4u8 => .Some(.Trim),
+        5u8 => .Some(.PaintedTrim),
+        6u8 => .Some(.LevelEmitter),
+        7u8 => .Some(.Cable),
+        8u8 => .Some(.CableFramed),
+        9u8 => .Some(.BasicHopper),
+        10u8 => .Some(.Interface),
+        11u8 => .Some(.FilingCabinet),
+        12u8 => .Some(.CableConnector),
+        13u8 => .Some(.CableConnectorFramed),
+        14u8 => .Some(.Proxy),
+        _ => .None,
+    }
+}
+
+/// Returns the registry path under `toms_storage:` for `k`.
+pub fn BlockKind.path(k: BlockKind) -> str {
+    match k {
+        .Connector => BLK_CONNECTOR,
+        .StorageTerminal => BLK_STORAGE_TERMINAL,
+        .CraftingTerminal => BLK_CRAFTING_TERMINAL,
+        .OpenCrate => BLK_OPEN_CRATE,
+        .Trim => BLK_TRIM,
+        .PaintedTrim => BLK_PAINTED_TRIM,
+        .LevelEmitter => BLK_LEVEL_EMITTER,
+        .Cable => BLK_CABLE,
+        .CableFramed => BLK_CABLE_FRAMED,
+        .BasicHopper => BLK_BASIC_HOPPER,
+        .Interface => BLK_INTERFACE,
+        .FilingCabinet => BLK_FILING_CABINET,
+        .CableConnector => BLK_CABLE_CONNECTOR,
+        .CableConnectorFramed => BLK_CABLE_CONNECTOR_FRAMED,
+        .Proxy => BLK_PROXY,
+    }
+}
+
+/// Returns the canonical `xxh64("toms_storage:<path>", 0)` hash for `path`.
+pub fn ts_hash(path: str) -> u64 {
+    prim.id_hash(RES_NS, path)
+}
+
+/// Returns the canonical `xxh64("minecraft:<path>", 0)` hash for `path`.
+pub fn mc_hash(path: str) -> u64 {
+    prim.id_hash("minecraft", path)
+}
+
+/// Resolves a canonical block `xxh64` hash to `BlockKind`.
+pub fn block_kind_from_hash(h: u64) -> Option<BlockKind> {
+    if h == 0u64 { return .None }
+    if h == ts_hash(BLK_CONNECTOR) { .Some(.Connector) }
+    else if h == ts_hash(BLK_STORAGE_TERMINAL) { .Some(.StorageTerminal) }
+    else if h == ts_hash(BLK_CRAFTING_TERMINAL) { .Some(.CraftingTerminal) }
+    else if h == ts_hash(BLK_OPEN_CRATE) { .Some(.OpenCrate) }
+    else if h == ts_hash(BLK_TRIM) { .Some(.Trim) }
+    else if h == ts_hash(BLK_PAINTED_TRIM) { .Some(.PaintedTrim) }
+    else if h == ts_hash(BLK_LEVEL_EMITTER) { .Some(.LevelEmitter) }
+    else if h == ts_hash(BLK_CABLE) { .Some(.Cable) }
+    else if h == ts_hash(BLK_CABLE_FRAMED) { .Some(.CableFramed) }
+    else if h == ts_hash(BLK_BASIC_HOPPER) { .Some(.BasicHopper) }
+    else if h == ts_hash(BLK_INTERFACE) { .Some(.Interface) }
+    else if h == ts_hash(BLK_FILING_CABINET) { .Some(.FilingCabinet) }
+    else if h == ts_hash(BLK_CABLE_CONNECTOR) { .Some(.CableConnector) }
+    else if h == ts_hash(BLK_CABLE_CONNECTOR_FRAMED) { .Some(.CableConnectorFramed) }
+    else if h == ts_hash(BLK_PROXY) { .Some(.Proxy) }
+    else { .None }
+}
+
+/// Returns `true` when `k` is a Storage or Crafting Terminal.
+@budget(max_heap_allocs: 0)
+pub fn BlockKind.is_terminal(k: BlockKind) -> bool {
+    k == .StorageTerminal || k == .CraftingTerminal
+}
+
+/// Returns `true` when `k` is a plain or framed Inventory Cable (non-functional conduit).
+@budget(max_heap_allocs: 0)
+pub fn BlockKind.is_pure_cable(k: BlockKind) -> bool {
+    k == .Cable || k == .CableFramed
+}
+
+/// Returns `true` when `k` is a plain or framed Inventory Cable Connector.
+@budget(max_heap_allocs: 0)
+pub fn BlockKind.is_cable_connector(k: BlockKind) -> bool {
+    k == .CableConnector || k == .CableConnectorFramed
+}
+
+/// Returns `true` when `k` renders dynamic 6-way cable hub/arms via `batch3d`.
+@budget(max_heap_allocs: 0)
+pub fn BlockKind.renders_cable_mesh(k: BlockKind) -> bool {
+    k == .Cable || k == .CableFramed || k == .CableConnector || k == .CableConnectorFramed
+}
+
+/// Returns `true` when `k` implements upstream `IInventoryCable`.
+@budget(max_heap_allocs: 0)
+pub fn BlockKind.is_cable_member(k: BlockKind) -> bool {
+    match k {
+        .Connector | .StorageTerminal | .CraftingTerminal | .LevelEmitter
+        | .Cable | .CableFramed | .BasicHopper | .Interface
+        | .CableConnector | .CableConnectorFramed => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `k` accepts a `PaintKit` (upstream `IPaintable`).
+@budget(max_heap_allocs: 0)
+pub fn BlockKind.is_paintable(k: BlockKind) -> bool {
+    k == .Trim || k == .PaintedTrim || k == .CableFramed || k == .CableConnectorFramed || k == .Proxy
+}
+
+/// Returns `true` when `k` is an Inventory Trim or Painted Trim.
+@budget(max_heap_allocs: 0)
+pub fn BlockKind.is_trim(k: BlockKind) -> bool {
+    k == .Trim || k == .PaintedTrim
+}
+
+/// Returns `true` when `k` is highlighted in 3D while holding an Inventory Configurator.
+/// Returns packed `0xRRGGBB` color, or `0` if not highlighted.
+@budget(max_heap_allocs: 0)
+pub fn BlockKind.highlight_rgb(k: BlockKind) -> u32 {
+    match k {
+        .PaintedTrim => 0x888888u32,
+        .CableFramed => 0xFF0000u32,
+        .CableConnectorFramed => 0xFFFF00u32,
+        .Proxy => 0x880088u32,
+        _ => 0u32,
+    }
+}
+
+/// Returns `true` when a cable node of kind `k` (with `facing`) accepts a cable connection
+/// arriving on face `from_face` of this block (matches upstream `IInventoryCable.canConnectFrom`).
+@budget(max_heap_allocs: 0)
+pub fn BlockKind.can_connect_from(k: BlockKind, facing: u8, from_face: u8) -> bool {
+    match k {
+        .Cable | .CableFramed | .Connector | .Interface => true,
+        .CableConnector | .CableConnectorFramed => from_face != facing,
+        .StorageTerminal | .CraftingTerminal => from_face == facing,
+        .LevelEmitter => from_face == face_opposite(facing),
+        .BasicHopper => face_same_axis(facing, from_face),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `item_hash` is one of the 3 `IItemFilter` items.
+pub fn is_filter_item_hash(h: u64) -> bool {
+    h == ts_hash(ITM_ITEM_FILTER) || h == ts_hash(ITM_POLY_FILTER) || h == ts_hash(ITM_TAG_FILTER)
+}
+
+/// Returns `true` when `item_hash` is a `WirelessTerminal` or `AdvWirelessTerminal`.
+pub fn is_wireless_terminal_hash(h: u64) -> bool {
+    h == ts_hash(ITM_WIRELESS_TERMINAL) || h == ts_hash(ITM_ADV_WIRELESS_TERMINAL)
+}
+
+/// Returns `true` when `screen_id` belongs to `tomsstorage`.
+@budget(max_heap_allocs: 0)
+pub fn is_ts_screen(screen_id: u16) -> bool {
+    screen_id >= SCREEN_STORAGE_TERMINAL && screen_id <= SCREEN_FILING_CABINET
+}
+
+/// Five-level storage priority matching upstream `Priority`.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Priority {
+    /// Lowest priority (`-2`).
+    Lowest
+    /// Low priority (`-1`).
+    Low
+    /// Normal default priority (`0`).
+    Normal
+    /// High priority (`+1`).
+    High
+    /// Highest priority (`+2`).
+    Highest
+}
+
+/// Converts `Priority` to ordinal `0..=4`.
+@budget(max_heap_allocs: 0)
+pub fn Priority.to_u8(p: Priority) -> u8 {
+    match p {
+        .Lowest => 0u8,
+        .Low => 1u8,
+        .Normal => 2u8,
+        .High => 3u8,
+        .Highest => 4u8,
+    }
+}
+
+/// Decodes `Priority` from ordinal `0..=4` (clamped).
+@budget(max_heap_allocs: 0)
+pub fn Priority.from_u8(v: u8) -> Priority {
+    match v {
+        0u8 => .Lowest,
+        1u8 => .Low,
+        2u8 => .Normal,
+        3u8 => .High,
+        _ => .Highest,
+    }
+}
+
+/// Combines two stacked filter priorities matching upstream `Priority.add`.
+@budget(max_heap_allocs: 0)
+pub fn Priority.add(a: Priority, b: Priority) -> Priority {
+    if a == .Normal { return b }
+    if b == .Normal { return a }
+    let sum: i32 = (Priority.to_u8(a).to_i32() - 2i32) + (Priority.to_u8(b).to_i32() - 2i32) + 2i32
+    let clamped: i32 = if sum < 0i32 { 0i32 } else if sum > 4i32 { 4i32 } else { sum }
+    Priority.from_u8(clamped.to_u8())
+}
+
+/// Cycles to the next `Priority` level.
+@budget(max_heap_allocs: 0)
+pub fn Priority.next(p: Priority) -> Priority {
+    Priority.from_u8((Priority.to_u8(p) + 1u8) % 5u8)
+}
+
+/// Returns the short display label for `Priority`.
+pub fn Priority.label(p: Priority) -> str {
+    match p {
+        .Lowest => "Lowest",
+        .Low => "Low",
+        .Normal => "Normal",
+        .High => "High",
+        .Highest => "Highest",
+    }
+}
+
+/// Six terminal sorting modes matching upstream `SortingTypes`.
+@derive(Copy, Eq, Hash)
+pub enum SortType {
+    /// Sort by total item quantity (descending by default).
+    Amount
+    /// Sort by display name.
+    Name
+    /// Sort by mod namespace.
+    Mod
+    /// Sort by used slot count descending, then quantity descending, then name.
+    SpaceEfficiency
+    /// Sort by canonical item registry ID.
+    Id
+    /// Sort by creative catalog display order, then name.
+    Type
+}
+
+/// Converts `SortType` to ordinal `0..=5`.
+@budget(max_heap_allocs: 0)
+pub fn SortType.to_u8(s: SortType) -> u8 {
+    match s {
+        .Amount => 0u8,
+        .Name => 1u8,
+        .Mod => 2u8,
+        .SpaceEfficiency => 3u8,
+        .Id => 4u8,
+        .Type => 5u8,
+    }
+}
+
+/// Decodes `SortType` from ordinal `0..=5` (wraps out-of-range to `.Amount`).
+@budget(max_heap_allocs: 0)
+pub fn SortType.from_u8(v: u8) -> SortType {
+    match v {
+        0u8 => .Amount,
+        1u8 => .Name,
+        2u8 => .Mod,
+        3u8 => .SpaceEfficiency,
+        4u8 => .Id,
+        5u8 => .Type,
+        _ => .Amount,
+    }
+}
+
+/// Cycles to the next `SortType`.
+@budget(max_heap_allocs: 0)
+pub fn SortType.next(s: SortType) -> SortType {
+    SortType.from_u8((SortType.to_u8(s) + 1u8) % 6u8)
+}
+
+/// Three terminal mouse control schemes matching upstream `ControllMode`.
+@derive(Copy, Eq, Hash)
+pub enum ControlMode {
+    /// AE-like: Shift+RMB pulls one, Ctrl+Shift+RMB transfers one.
+    Ae
+    /// RS-like: MMB pulls one, Shift+MMB transfers one.
+    Rs
+    /// Vanilla-like: RMB pulls one when carrying, Shift+RMB transfers one.
+    Def
+}
+
+/// Converts `ControlMode` to ordinal `0..=2`.
+@budget(max_heap_allocs: 0)
+pub fn ControlMode.to_u8(c: ControlMode) -> u8 {
+    match c {
+        .Ae => 0u8,
+        .Rs => 1u8,
+        .Def => 2u8,
+    }
+}
+
+/// Decodes `ControlMode` from ordinal (modulo 3).
+@budget(max_heap_allocs: 0)
+pub fn ControlMode.from_u8(v: u8) -> ControlMode {
+    match v % 3u8 {
+        0u8 => .Ae,
+        1u8 => .Rs,
+        _ => .Def,
+    }
+}
+
+/// Terminal storage-grid interaction verb matching upstream `TerminalSyncManager.SlotAction`.
+@derive(Copy, Eq, Hash)
+pub enum TermSlotAction {
+    /// Push carried stack into network, or pull up to one full stack onto cursor.
+    PullOrPushStack
+    /// Pull 1 item (onto cursor, or into player inventory when `transfer_one` is true).
+    PullOne
+    /// Push half of carried stack, or pull half of `min(qty, max_stack)`.
+    GetHalf
+    /// Push quarter of carried stack, or pull quarter of `min(qty, max_stack)`.
+    GetQuarter
+    /// Shift-click pull up to one full stack straight into player inventory.
+    ShiftPull
+    /// Space-click deposit all 27 main-inventory slots (`9..36`) into the network.
+    SpaceClick
+}
+
+/// Converts `TermSlotAction` to wire tag `0..=5`.
+@budget(max_heap_allocs: 0)
+pub fn TermSlotAction.to_u8(a: TermSlotAction) -> u8 {
+    match a {
+        .PullOrPushStack => 0u8,
+        .PullOne => 1u8,
+        .GetHalf => 2u8,
+        .GetQuarter => 3u8,
+        .ShiftPull => 4u8,
+        .SpaceClick => 5u8,
+    }
+}
+
+/// Decodes `TermSlotAction` from wire tag `0..=5`.
+@budget(max_heap_allocs: 0)
+pub fn TermSlotAction.from_u8(v: u8) -> Option<TermSlotAction> {
+    match v {
+        0u8 => .Some(.PullOrPushStack),
+        1u8 => .Some(.PullOne),
+        2u8 => .Some(.GetHalf),
+        3u8 => .Some(.GetQuarter),
+        4u8 => .Some(.ShiftPull),
+        5u8 => .Some(.SpaceClick),
+        _ => .None,
+    }
+}
+
+/// Dimension-scoped integer block coordinate.
+@derive(Copy, Eq, Hash)
+pub struct Pos3 {
+    /// Dimension ID (`0` Overworld, `-1` Nether, `1` End).
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
+/// Constructs a `Pos3`.
+@budget(max_heap_allocs: 0)
+pub fn pos3(dim: i32, x: i32, y: i32, z: i32) -> Pos3 {
+    Pos3 { dim: dim, x: x, y: y, z: z }
+}
+
+/// Returns the adjacent `Pos3` offset by one block along `face` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn Pos3.step(p: Pos3, face: u8) -> Pos3 {
+    match face {
+        0u8 => Pos3 { dim: p.dim, x: p.x, y: p.y - 1i32, z: p.z },
+        1u8 => Pos3 { dim: p.dim, x: p.x, y: p.y + 1i32, z: p.z },
+        2u8 => Pos3 { dim: p.dim, x: p.x, y: p.y, z: p.z - 1i32 },
+        3u8 => Pos3 { dim: p.dim, x: p.x, y: p.y, z: p.z + 1i32 },
+        4u8 => Pos3 { dim: p.dim, x: p.x - 1i32, y: p.y, z: p.z },
+        5u8 => Pos3 { dim: p.dim, x: p.x + 1i32, y: p.y, z: p.z },
+        _ => p,
+    }
+}
+
+/// Overflow-safe squared integer distance between two block positions (ignores `dim`).
+@budget(max_heap_allocs: 0)
+pub fn Pos3.dist_sqr_i64(a: Pos3, b: Pos3) -> i64 {
+    let dx: i64 = a.x.to_i64() - b.x.to_i64()
+    let dy: i64 = a.y.to_i64() - b.y.to_i64()
+    let dz: i64 = a.z.to_i64() - b.z.to_i64()
+    let cap: i64 = 1_000_000_000i64
+    let adx: i64 = if dx < 0i64 { -dx } else { dx }
+    let ady: i64 = if dy < 0i64 { -dy } else { dy }
+    let adz: i64 = if dz < 0i64 { -dz } else { dz }
+    if adx > cap || ady > cap || adz > cap {
+        return std.i64.MAX
+    }
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Squared Euclidean distance from block center `(x+0.5, y+0.5, z+0.5)` to `pt`.
+@budget(max_heap_allocs: 0)
+pub fn Pos3.center_dist_sqr(p: Pos3, pt: marrow.Vec3d) -> f64 {
+    let dx: f64 = pt.x - (p.x.to_f64() + 0.5f64)
+    let dy: f64 = pt.y - (p.y.to_f64() + 0.5f64)
+    let dz: f64 = pt.z - (p.z.to_f64() + 0.5f64)
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Deterministic non-negative phase hash for staggering periodic block-entity ticks.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn Pos3.phase(p: Pos3, period: u64) -> u64 {
+    if period == 0u64 { return 0u64 }
+    let hx: u64 = p.x.to_i64().to_u64() * 73856093u64
+    let hy: u64 = p.y.to_i64().to_u64() * 19349663u64
+    let hz: u64 = p.z.to_i64().to_u64() * 83492791u64
+    let hd: u64 = p.dim.to_i64().to_u64() * 2654435761u64
+    (hx ^ hy ^ hz ^ hd) % period
+}
+
+/// Returns the opposite of `face` (`0..=5`), or `FACE_NONE` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn face_opposite(face: u8) -> u8 {
+    match face {
+        0u8 => 1u8,
+        1u8 => 0u8,
+        2u8 => 3u8,
+        3u8 => 2u8,
+        4u8 => 5u8,
+        5u8 => 4u8,
+        _ => FACE_NONE,
+    }
+}
+
+/// Returns `true` when `a` and `b` are valid faces on the same axis.
+@budget(max_heap_allocs: 0)
+pub fn face_same_axis(a: u8, b: u8) -> bool {
+    a < 6u8 && b < 6u8 && (a / 2u8) == (b / 2u8)
+}
+
+/// Returns the lowercase Minecraft direction name for `face`.
+pub fn face_name(face: u8) -> str {
+    match face {
+        0u8 => "down",
+        1u8 => "up",
+        2u8 => "north",
+        3u8 => "south",
+        4u8 => "west",
+        5u8 => "east",
+        _ => "north",
+    }
+}
+
+/// Returns the capitalized short label for `face`.
+pub fn face_label(face: u8) -> str {
+    match face {
+        0u8 => "Down",
+        1u8 => "Up",
+        2u8 => "North",
+        3u8 => "South",
+        4u8 => "West",
+        5u8 => "East",
+        _ => "None",
+    }
+}
+
+/// Parses a lowercase Minecraft direction name into `0..=5`.
+pub fn face_from_name(name: str) -> Option<u8> {
+    if name == "down" { .Some(FACE_DOWN) }
+    else if name == "up" { .Some(FACE_UP) }
+    else if name == "north" { .Some(FACE_NORTH) }
+    else if name == "south" { .Some(FACE_SOUTH) }
+    else if name == "west" { .Some(FACE_WEST) }
+    else if name == "east" { .Some(FACE_EAST) }
+    else { .None }
+}
+
+/// 128-bit UUID (used for Inventory Link channels and player ownership).
+@derive(Copy, Eq, Hash)
+pub struct Uuid128 {
+    /// Most-significant 64 bits.
+    pub hi: u64
+    /// Least-significant 64 bits.
+    pub lo: u64
+}
+
+/// Returns the nil UUID (`0, 0`).
+@budget(max_heap_allocs: 0)
+pub fn Uuid128.nil() -> Uuid128 {
+    Uuid128 { hi: 0u64, lo: 0u64 }
+}
+
+/// Returns `true` when `u` is the nil UUID.
+@budget(max_heap_allocs: 0)
+pub fn Uuid128.is_nil(u: Uuid128) -> bool {
+    u.hi == 0u64 && u.lo == 0u64
+}
+
+/// Exact item identity `(canonical xxh64 item hash, interned MCP1 meta_id)`.
+@derive(Copy, Eq, Hash)
+pub struct ItemKey {
+    /// Canonical `xxh64("ns:path", 0)` item hash (`0` when empty).
+    pub hash: u64
+    /// Interned `MCP1` component patch ID (`0` when default/no patch).
+    pub meta_id: u32
+}
+
+/// Returns the empty `ItemKey`.
+@budget(max_heap_allocs: 0)
+pub fn ItemKey.empty() -> ItemKey {
+    ItemKey { hash: 0u64, meta_id: 0u32 }
+}
+
+/// Returns `true` when `k` is empty or carries `META_ID_INVALID`.
+@budget(max_heap_allocs: 0)
+pub fn ItemKey.is_empty(k: ItemKey) -> bool {
+    k.hash == 0u64
+}
+
+/// Returns `true` when `k` is valid and non-empty (not poisoned with `META_ID_INVALID`).
+@budget(max_heap_allocs: 0)
+pub fn ItemKey.is_valid(k: ItemKey) -> bool {
+    k.hash != 0u64 && k.meta_id != META_ID_INVALID
+}
+
+/// Folds a 64-bit `xxh64` item hash to a 28-bit ID matching `HostCoreRuntime.foldResourceId28`.
+@budget(max_heap_allocs: 0)
+pub fn fold_resource_id28(id_hash: u64) -> u32 {
+    let raw: u32 = ((id_hash ^ (id_hash >> 28u64)) & 0x0FFF_FFFFu64).to_u32()
+    if raw == 0u32 { 1u32 } else { raw }
+}
+
+/// Converts an `ItemKey` into a `resource.ResourceKey` suitable for `WorldWrite.drop_item`
+/// and `Ui.item` (raw `xxh64` when `meta_id == 0`, folded `Item | id28 | meta_id` when `meta_id != 0`).
+@budget(max_heap_allocs: 0)
+pub fn ItemKey.to_drop_resource_key(k: ItemKey) -> resource.ResourceKey {
+    if k.hash == 0u64 {
+        resource.key_empty()
+    } else if k.meta_id == 0u32 {
+        resource.key_from_bits(k.hash)
+    } else {
+        resource.key_new(resource.ResourceKind.Item, fold_resource_id28(k.hash), k.meta_id)
+    }
+}
+
+/// Discrete item stack preserving full 64-bit item hash and 32-bit `meta_id`.
+@derive(Copy, Eq)
+pub struct ItemStack {
+    /// Item identity.
+    pub key: ItemKey
+    /// Item count (`<= 0` means empty).
+    pub count: i64
+}
+
+/// Returns an empty `ItemStack`.
+@budget(max_heap_allocs: 0)
+pub fn ItemStack.empty() -> ItemStack {
+    ItemStack { key: ItemKey.empty(), count: 0i64 }
+}
+
+/// Constructs an `ItemStack`, normalizing non-positive counts or zero hashes to empty.
+@budget(max_heap_allocs: 0)
+pub fn ItemStack.new(hash: u64, meta_id: u32, count: i64) -> ItemStack {
+    if hash == 0u64 || count <= 0i64 {
+        ItemStack.empty()
+    } else {
+        ItemStack { key: ItemKey { hash: hash, meta_id: meta_id }, count: count }
+    }
+}
+
+/// Returns `true` when `s` is empty.
+@budget(max_heap_allocs: 0)
+pub fn ItemStack.is_empty(s: ItemStack) -> bool {
+    s.key.hash == 0u64 || s.count <= 0i64
+}
+
+/// Returns `true` when `a` and `b` are non-empty and share exact `(hash, meta_id)` (neither poisoned).
+@budget(max_heap_allocs: 0)
+pub fn ItemStack.same_item_and_meta(a: ItemStack, b: ItemStack) -> bool {
+    !ItemStack.is_empty(a)
+        && !ItemStack.is_empty(b)
+        && a.key.hash == b.key.hash
+        && a.key.meta_id == b.key.meta_id
+        && a.key.meta_id != META_ID_INVALID
+}
+
+/// Converts a `marrow.StackHandle` into an `ItemStack`.
+@budget(max_heap_allocs: 0)
+pub fn ItemStack.from_handle(h: marrow.StackHandle) -> ItemStack {
+    if h.key.bits == 0u64 || h.amount <= 0i64 {
+        return ItemStack.empty()
+    }
+    let meta: u32 = (h.aux_val & 0xFFFF_FFFFu64).to_u32()
+    ItemStack { key: ItemKey { hash: h.key.bits, meta_id: meta }, count: h.amount }
+}
+
+/// Converts an `ItemStack` into a `marrow.StackHandle` for `WorldWrite.set_player_slot` / `set_carried`.
+@budget(max_heap_allocs: 0)
+pub fn ItemStack.to_handle(s: ItemStack) -> marrow.StackHandle {
+    if ItemStack.is_empty(s) {
+        marrow.stack_handle_empty()
+    } else {
+        marrow.StackHandle {
+            key: resource.key_from_bits(s.key.hash),
+            amount: s.count,
+            aux_val: s.key.meta_id.to_u64(),
+        }
+    }
+}
+
+/// Formats a non-negative item count into at most 4 characters using `KMGTPE` suffixes
+/// and truncation toward zero, matching upstream `NumberFormatUtil.formatNumber`.
+pub fn format_count(number: i64) -> str {
+    if number <= 0i64 {
+        return "0"
+    }
+    if number <= 9999i64 {
+        return "${number}"
+    }
+    let suffixes: [u8; 6] = ['K', 'M', 'G', 'T', 'P', 'E']
+    let base: i64 = number
+    let last: i64 = number
+    let exp: u64 = 0u64
+    let started: bool = false
+    while (!started || base >= 1000i64) && exp < 6u64 {
+        last = base
+        base = base / 1000i64
+        if started {
+            exp += 1u64
+        } else {
+            started = true
+        }
+        if base < 1000i64 {
+            break
+        }
+    }
+    let sfx: u8 = if exp < 6u64 { suffixes[exp] } else { 'E' }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    if base < 10i64 {
+        let tenth: i64 = (last / 100i64) % 10i64
+        b.push_i64(base)
+        if tenth > 0i64 {
+            b.push_byte('.')
+            b.push_i64(tenth)
+        }
+        b.push_byte(sfx)
+    } else {
+        b.push_i64(base)
+        b.push_byte(sfx)
+    }
+    b.to_str() ?? "${base}"
+}
+
+/// Returns a lowercase ASCII copy of `s` (non-ASCII UTF-8 bytes pass through unchanged).
+pub fn ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c: u8 = raw[i]
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 character boundary.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut: u64 = s.floor_char_boundary(max_bytes)
+    let raw: [u8] = s
+    std.text.from_utf8_slice(raw[0u64..cut]) ?? ""
+}
+
+/// Returns `true` when `s` is a valid Minecraft `namespace:path` identifier.
+pub fn is_valid_mc_id(s: str) -> bool {
+    let raw: [u8] = s
+    content.is_valid_block_id(raw)
+}

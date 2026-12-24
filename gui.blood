@@ -1,0 +1,1277 @@
+namespace tomsstorage
+
+// All 8 native Minecraft pixel-art GUIs (`kit_vanilla.VanillaTheme.light()`),
+// the Inventory Configurator HUD overlay, transient actionbar toast overlay,
+// carried cursor stack rendering, HUD exclusion regions (for JEI), and tooltips.
+// Strictly `0px` radius, integer-snapped, zero web-style cards or rounded pills.
+
+/// Client-only transient UI state (never persisted to disk or world saves).
+pub struct TsUiState {
+    /// Active terminal search box text.
+    pub search_text: str
+    /// True while any text field in our active screen holds keyboard focus.
+    pub text_focused: bool
+    /// True once `search_text` / auto-focus was initialized for the current `screen_rev`.
+    pub init_rev: u32
+    /// True when the terminal search-mode popup menu is open.
+    pub search_popup_open: bool
+    /// Terminal storage grid scroll offset in logical pixels.
+    pub term_scroll_y: f32
+    /// Filing Cabinet scroll offset in logical pixels.
+    pub cab_scroll_y: f32
+    /// Inventory Link channel list scroll offset in logical pixels.
+    pub link_scroll_y: f32
+    /// Inventory Link new-channel name input.
+    pub link_name: str
+    /// Inventory Link new-channel public flag.
+    pub link_public: bool
+    /// Level Emitter threshold text box string.
+    pub emitter_text: str
+    /// Last synced Level Emitter integer count (to refresh text box on button clicks).
+    pub emitter_last_count: i32
+    /// Tag Item Filter manual tag ID input.
+    pub tag_input: str
+    /// Selected index in Tag Item Filter's left (sample item tags) list (`-1` none).
+    pub tag_sel_left: i32
+    /// Selected index in Tag Item Filter's right (active filter tags) list (`-1` none).
+    pub tag_sel_right: i32
+    /// Frozen terminal item key order while holding Shift with ghost mode enabled.
+    pub frozen_order: Vec<ItemKey>
+    /// Transient actionbar toast text.
+    pub toast_text: str
+    /// Client tick when the toast expires.
+    pub toast_until_tick: u64
+    /// Previous-frame Escape key state (for clean edge detection).
+    pub prev_esc: bool
+    /// Previous-frame E key state.
+    pub prev_e: bool
+    /// Previous-frame B key state.
+    pub prev_b: bool
+    /// Set when the user pressed Escape to blur a focused text field.
+    pub request_blur: bool
+    /// Cached terminal entries from the latest server/client snapshot.
+    pub cached_entries: Vec<TerminalEntry>
+    /// Cached terminal usage stats.
+    pub cached_usage: UsageInfo
+    /// Pending C2S packets generated during `on_hud_2d` / `on_input` to send via `marrow.Net`.
+    pub outbox: Vec<C2sPacket>
+}
+
+/// Creates a fresh empty `TsUiState`.
+pub fn TsUiState.new() -> TsUiState {
+    TsUiState {
+        search_text: "",
+        text_focused: false,
+        init_rev: 0u32,
+        search_popup_open: false,
+        term_scroll_y: 0.0f32,
+        cab_scroll_y: 0.0f32,
+        link_scroll_y: 0.0f32,
+        link_name: "",
+        link_public: false,
+        emitter_text: "1",
+        emitter_last_count: -1i32,
+        tag_input: "",
+        tag_sel_left: -1i32,
+        tag_sel_right: -1i32,
+        frozen_order: Vec.new<ItemKey>(),
+        toast_text: "",
+        toast_until_tick: 0u64,
+        prev_esc: false,
+        prev_e: false,
+        prev_b: false,
+        request_blur: false,
+        cached_entries: Vec.new<TerminalEntry>(),
+        cached_usage: UsageInfo { inventories: 0i32, all_slots: 0i32, free_slots: 0i32 },
+        outbox: Vec.new<C2sPacket>(),
+    }
+}
+
+/// Resets transient screen-scoped UI fields (called on close, world load, and shutdown).
+pub fn TsUiState.reset_screen(mut u: TsUiState) {
+    u.text_focused = false
+    u.search_popup_open = false
+    u.term_scroll_y = 0.0f32
+    u.cab_scroll_y = 0.0f32
+    u.link_scroll_y = 0.0f32
+    u.link_name = ""
+    u.tag_input = ""
+    u.tag_sel_left = -1i32
+    u.tag_sel_right = -1i32
+    u.emitter_last_count = -1i32
+    u.frozen_order.clear()
+    u.request_blur = false
+    u.init_rev = 0u32
+}
+
+priv fn push_c2s(mut u: TsUiState, sess: PlayerSession, move body: C2sBody) {
+    if u.outbox.len() < 64u64 {
+        u.outbox.push(C2sPacket { screen_id: sess.screen_id, screen_rev: sess.screen_rev, body: move body })
+    }
+}
+
+priv fn fill_rect(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(kit_vanilla.snap_rect(r), marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT,
+        rgba0: rgba,
+        rgba1: 0u32,
+        radius_px: 0u8,
+        border_half_px: 0u8,
+        uv: (0u16, 0u16, 0u16, 0u16),
+        aux: (0u8, 0u8, 0u8, 0u8),
+        flags: 0u8,
+    })
+}
+
+priv fn frame_1px(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    let s: marrow.Rect = kit_vanilla.snap_rect(r)
+    fill_rect(marrow.rect(s.x, s.y, s.w, 1.0f32), rgba)
+    fill_rect(marrow.rect(s.x, s.y + s.h - 1.0f32, s.w, 1.0f32), rgba)
+    fill_rect(marrow.rect(s.x, s.y, 1.0f32, s.h), rgba)
+    fill_rect(marrow.rect(s.x + s.w - 1.0f32, s.y, 1.0f32, s.h), rgba)
+}
+
+priv fn draw_inset_box(r: marrow.Rect, bg: u32) needs { marrow.Ui } {
+    let s: marrow.Rect = kit_vanilla.snap_rect(r)
+    fill_rect(s, bg)
+    fill_rect(marrow.rect(s.x, s.y, s.w, 1.0f32), 0x373737FFu32)
+    fill_rect(marrow.rect(s.x, s.y, 1.0f32, s.h), 0x373737FFu32)
+    fill_rect(marrow.rect(s.x, s.y + s.h - 1.0f32, s.w, 1.0f32), 0xFFFFFFFFu32)
+    fill_rect(marrow.rect(s.x + s.w - 1.0f32, s.y, 1.0f32, s.h), 0xFFFFFFFFu32)
+}
+
+priv fn make_item_view(cat: ItemCatalog, st: ItemStack, show_count: bool) -> marrow.ItemView {
+    if ItemStack.is_empty(st) {
+        return marrow.item_view_empty()
+    }
+    let id: str = ItemCatalog.id_of(cat, st.key.hash)
+    let cnt_i64: i64 = if show_count { st.count } else { 1i64 }
+    let cnt_u32: u32 = if cnt_i64 <= 0i64 { 0u32 } else if cnt_i64 > 999_999i64 { 999_999u32 } else { cnt_i64.to_u32() }
+    let rk: resource.ResourceKey = ItemKey.to_drop_resource_key(st.key)
+    marrow.ItemView {
+        id: move id,
+        nbt_hash: st.key.meta_id.to_u64(),
+        count: cnt_u32,
+        max_damage: 0u32,
+        damage: 0u32,
+        cooldown01: 0.0f32,
+        glint: false,
+        is_fluid: false,
+        key: rk.bits,
+        count_i64: cnt_i64,
+    }
+}
+
+priv struct HoverTip {
+    pub active: bool
+    pub title: str
+    pub lines: Vec<str>
+    pub mod_name: str
+}
+
+priv fn HoverTip.none() -> HoverTip {
+    HoverTip { active: false, title: "", lines: Vec.new<str>(), mod_name: "" }
+}
+
+priv fn set_tip(mut tip: HoverTip, title: str, line1: str) {
+    tip.active = true
+    tip.title = title.clone()
+    tip.lines.clear()
+    if !line1.is_empty() { tip.lines.push(line1.clone()) }
+    tip.mod_name = ""
+}
+
+priv fn set_item_tip(mut tip: HoverTip, w: TsWorld, key: ItemKey, count: i64, used_slots: u32, show_amount: bool, shift: bool, ctrl: bool) {
+    if !ItemKey.is_valid(key) { return }
+    tip.active = true
+    let base_name: str = ItemCatalog.name_of(w.catalog, key.hash)
+    let pd: PaintData = lookup_paint_data(w.components, key.meta_id)
+    if !pd.state_name.is_empty() {
+        let pid: str = parse_block_state_id(pd.state_name)
+        tip.title = "${base_name} (${pid})"
+    } else {
+        tip.title = move base_name
+    }
+    tip.lines.clear()
+    if show_amount {
+        tip.lines.push("Item Amount: ${count}")
+        if used_slots > 0u32 && shift {
+            tip.lines.push("Used Slots: ${used_slots}")
+        }
+    }
+    if key.hash == ts_hash(ITM_ADV_WIRELESS_TERMINAL) {
+        if lookup_bound_pos(w.components, key.meta_id) is .Some(bp) {
+            tip.lines.push("Bound to (${bp.x}, ${bp.y}, ${bp.z}) dim ${bp.dim}")
+        }
+        tip.lines.push("Press [B] to open")
+    } else if key.hash == ts_hash(ITM_ITEM_FILTER) {
+        if ctrl {
+            let d: SimpleFilterData = lookup_simple_filter(w.components, key.meta_id)
+            let any: bool = false
+            for i in 0u64..9u64 {
+                if d.slots[i].hash != 0u64 {
+                    tip.lines.push("- ${ItemCatalog.name_of(w.catalog, d.slots[i].hash)}")
+                    any = true
+                }
+            }
+            if !any { tip.lines.push("No items") }
+            tip.lines.push(if d.allow_list { "Allow matching" } else { "Reject matching" })
+        } else {
+            tip.lines.push("Hold CTRL for configuration details.")
+        }
+    } else if key.hash == ts_hash(ITM_TAG_FILTER) {
+        if ctrl {
+            let d: TagFilterData = lookup_tag_filter(w.components, key.meta_id)
+            if d.tags.is_empty() {
+                tip.lines.push("No items")
+            } else {
+                for i in 0u64..d.tags.len() {
+                    tip.lines.push("- #${d.tags[i]}")
+                }
+            }
+            tip.lines.push(if d.allow_list { "Allow matching" } else { "Reject matching" })
+        } else {
+            tip.lines.push("Hold CTRL for configuration details.")
+        }
+    } else if key.hash == ts_hash(ITM_PAINT_KIT) && pd.damage > 0u32 {
+        let rem: u32 = if pd.damage >= PAINT_KIT_DURABILITY { 0u32 } else { PAINT_KIT_DURABILITY - pd.damage }
+        tip.lines.push("Durability: ${rem}/${PAINT_KIT_DURABILITY}")
+    }
+    let ns: str = ItemCatalog.ns_of(w.catalog, key.hash)
+    tip.mod_name = if ns == RES_NS { "Tom's Simple Storage" } else if ns == "minecraft" { "Minecraft" } else { ns }
+}
+
+priv fn draw_side_btn(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    r: marrow.Rect,
+    tip_title: str,
+    tip_sub: str,
+    mut tip: HoverTip,
+) -> bool needs { marrow.Ui } {
+    let clicked: bool = kit_vanilla.mc_button_sdk(th, id, label, true, r)
+    if marrow.Ui.hit_test(r) {
+        set_tip(mut tip, tip_title, tip_sub)
+    }
+    clicked
+}
+
+priv fn draw_player_inv(
+    th: kit_vanilla.VanillaTheme,
+    w: TsWorld,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    ox: f32,
+    oy: f32,
+    shift: bool,
+    ctrl: bool,
+    mut ui_st: TsUiState,
+    mut tip: HoverTip,
+) needs { marrow.Ui } {
+    kit_vanilla.mc_label_sdk(th, "ts.inv.lbl", "Inventory", ox + 1.0f32, oy)
+    let gy: f32 = oy + 10.0f32
+    // Main 3x9 (slots 9..36)
+    for row in 0u64..3u64 {
+        for col in 0u64..9u64 {
+            let slot: u64 = 9u64 + row * 9u64 + col
+            let r: marrow.Rect = marrow.rect(ox + col.to_f32() * 18.0f32, gy + row.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+            let st: ItemStack = inv.slots[slot]
+            let iv: marrow.ItemView = make_item_view(w.catalog, st, true)
+            let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "ts.pinv.${slot}", iv, 0u8, r)
+            if slot == sess.locked_slot.to_u64() {
+                kit_vanilla.mc_slot_overlay_sdk(r, 0x00000066u32)
+            } else if WireSlotClick.from_slot_action(act) is .Some(clk) {
+                push_c2s(mut ui_st, sess, .PlayerSlot { slot: slot.to_u16(), click: clk })
+            }
+            if marrow.Ui.hit_test(r) && !ItemStack.is_empty(st) && ItemStack.is_empty(inv.carried) {
+                set_item_tip(mut tip, w, st.key, st.count, 0u32, false, shift, ctrl)
+            }
+        }
+    }
+    // Hotbar 1x9 (slots 0..9)
+    let hy: f32 = gy + 58.0f32
+    for col in 0u64..9u64 {
+        let r: marrow.Rect = marrow.rect(ox + col.to_f32() * 18.0f32, hy, 18.0f32, 18.0f32)
+        let st: ItemStack = inv.slots[col]
+        let iv: marrow.ItemView = make_item_view(w.catalog, st, true)
+        let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "ts.pinv.${col}", iv, 0u8, r)
+        if col == sess.locked_slot.to_u64() {
+            kit_vanilla.mc_slot_overlay_sdk(r, 0x00000066u32)
+        } else if WireSlotClick.from_slot_action(act) is .Some(clk) {
+            push_c2s(mut ui_st, sess, .PlayerSlot { slot: col.to_u16(), click: clk })
+        }
+        if marrow.Ui.hit_test(r) && !ItemStack.is_empty(st) && ItemStack.is_empty(inv.carried) {
+            set_item_tip(mut tip, w, st.key, st.count, 0u32, false, shift, ctrl)
+        }
+    }
+}
+
+priv fn sort_short(s: SortType) -> str {
+    match s {
+        .Amount => "#",
+        .Name => "A",
+        .Mod => "M",
+        .SpaceEfficiency => "%",
+        .Id => "I",
+        .Type => "T",
+    }
+}
+
+priv fn sort_tip(s: SortType) -> str {
+    match s {
+        .Amount => "Sort by Item Amount",
+        .Name => "Sort by Item Name",
+        .Mod => "Sort by Mod",
+        .SpaceEfficiency => "Sort by Space Efficiency",
+        .Id => "Sort by Item ID",
+        .Type => "Sort by Item Type",
+    }
+}
+
+priv fn ctrl_short(c: ControlMode) -> str {
+    match c {
+        .Ae => "AE",
+        .Rs => "RS",
+        .Def => "VN",
+    }
+}
+
+priv fn ctrl_tip(c: ControlMode) -> str {
+    match c {
+        .Ae => "AE Like Controls",
+        .Rs => "Refined Storage Like Controls",
+        .Def => "Vanilla Like Controls",
+    }
+}
+
+priv fn map_term_click(
+    act: marrow.SlotAction,
+    cm: ControlMode,
+    carrying: bool,
+    shift: bool,
+    ctrl: bool,
+) -> Option<(TermSlotAction, bool)> {
+    match act {
+        .QuickMove => .Some((.ShiftPull, false)),
+        .Clone => {
+            if cm == .Rs { .Some((.PullOne, shift)) } else { .None }
+        },
+        .PickupHalf | .PlaceOne => {
+            if cm == .Ae && shift {
+                .Some((.PullOne, ctrl))
+            } else if cm == .Def && (carrying || shift) {
+                if shift { .Some((.PullOne, true)) } else { .Some((.PullOne, false)) }
+            } else if ctrl {
+                .Some((.GetQuarter, false))
+            } else {
+                .Some((.GetHalf, false))
+            }
+        },
+        .PickupAll | .PlaceAll | .PickupAllMatching => {
+            if shift && !carrying { .Some((.ShiftPull, false)) } else { .Some((.PullOrPushStack, false)) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn draw_terminal_screen(
+    th: kit_vanilla.VanillaTheme,
+    w: TsWorld,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    vw: f32,
+    vh: f32,
+    is_crafting: bool,
+    shift: bool,
+    ctrl: bool,
+    space_down: bool,
+    mut ui_st: TsUiState,
+    mut tip: HoverTip,
+) needs { marrow.Ui } {
+    let sorting: u32 = 0u32
+    let search_type: u32 = 0u32
+    let modes: u32 = 0u32
+    let beacon_lvl: i32 = -1i32
+    let last_search: str = ""
+    let craft_grid: [ItemStack; 9] = [ItemStack.empty(); 9]
+    let craft_result: ItemStack = ItemStack.empty()
+    if w.terminals.get_view(sess.pos) is .Some(ts) {
+        sorting = ts.sorting
+        search_type = ts.search_type
+        modes = ts.modes
+        beacon_lvl = ts.beacon_level
+        last_search = ts.last_search.clone()
+        craft_grid = ts.craft_grid
+        craft_result = ts.craft_result
+    }
+    if ui_st.init_rev != sess.screen_rev {
+        ui_st.init_rev = sess.screen_rev
+        ui_st.search_text = if (search_type & SEARCH_KEEP) != 0u32 { last_search } else { "" }
+        ui_st.term_scroll_y = 0.0f32
+        ui_st.search_popup_open = false
+        ui_st.frozen_order.clear()
+        if (search_type & SEARCH_AUTO) != 0u32 {
+            marrow.Ui.set_focus(prim.id_hash_full("mod:tomsstorage/ts.term.search"))
+        }
+    }
+
+    let tall: bool = (modes & MODE_TALL) != 0u32
+    let base_h: f32 = if is_crafting { 170.0f32 } else { 114.0f32 }
+    let def_rows: u32 = if is_crafting && vh < 272.0f32 { 3u32 } else { 5u32 }
+    let rows: u32 = if tall {
+        let avail: f32 = vh - 24.0f32 - base_h
+        let r: i32 = (avail / 18.0f32).to_i32()
+        if r < 3i32 { 3u32 } else if r > 18i32 { 18u32 } else { r.to_u32() }
+    } else {
+        def_rows
+    }
+    let pw: f32 = 194.0f32
+    let ph: f32 = base_h + rows.to_f32() * 18.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    let title: str = if is_crafting { "C. Terminal" } else { "S. Terminal" }
+    kit_vanilla.container_panel_sdk(th, "ts.term.panel", title, marrow.rect(left, top, pw, ph))
+
+    // Search box (top right of header, recessed inset).
+    let sr: marrow.Rect = marrow.rect(left + 80.0f32, top + 4.0f32, 90.0f32, 12.0f32)
+    let ir: marrow.InputResult = marrow.Ui.text_edit(
+        "ts.term.search", ui_st.search_text, "Search...", MAX_SEARCH_BYTES.to_u32(), sr, 0u8,
+    )
+    if ir.focused { ui_st.text_focused = true }
+    if ir.right_clicked && !ui_st.search_text.is_empty() {
+        ui_st.search_text = ""
+        ui_st.term_scroll_y = 0.0f32
+        if (search_type & SEARCH_KEEP) != 0u32 {
+            push_c2s(mut ui_st, sess, .TermSearch { query: "" })
+        }
+    } else if ir.changed {
+        ui_st.search_text = ir.value.clone()
+        ui_st.term_scroll_y = 0.0f32
+        if (search_type & SEARCH_KEEP) != 0u32 {
+            push_c2s(mut ui_st, sess, .TermSearch { query: ir.value })
+        }
+    }
+
+    // Ghost/freeze-while-Shift sorting.
+    let ghost_on: bool = (sorting & SORT_NO_GHOST) == 0u32
+    if !(ghost_on && shift) && !ui_st.frozen_order.is_empty() {
+        ui_st.frozen_order.clear()
+    }
+    let sorted: Vec<TerminalEntry> = filter_and_sort_entries(
+        ui_st.cached_entries.view_of(),
+        ui_st.search_text,
+        sorting,
+        w.catalog,
+        w.tags,
+        w.components,
+        ui_st.frozen_order.view_of(),
+    )
+    if ghost_on && shift && ui_st.frozen_order.is_empty() && !sorted.is_empty() {
+        for i in 0u64..sorted.len() { ui_st.frozen_order.push(sorted[i].key) }
+    }
+
+    // Scrollbar & storage grid.
+    let total_rows: u32 = ((sorted.len() + 8u64) / 9u64).to_u32()
+    let grid_h: f32 = rows.to_f32() * 18.0f32
+    let content_h: f32 = (if total_rows > rows { total_rows } else { rows }).to_f32() * 18.0f32
+    let grid_area: marrow.Rect = marrow.rect(left + 7.0f32, top + 18.0f32, 162.0f32, grid_h)
+    let track: marrow.Rect = marrow.rect(left + 174.0f32, top + 18.0f32, 12.0f32, grid_h)
+    ui_st.term_scroll_y = kit_vanilla.chunky_scrollbar(th, "ts.term.scroll", track, grid_area, content_h, grid_h, 18.0f32)
+    let max_row_off: u32 = if total_rows > rows { total_rows - rows } else { 0u32 }
+    let row_off_i: i32 = ((ui_st.term_scroll_y + 9.0f32) / 18.0f32).to_i32()
+    let row_off: u32 = if row_off_i < 0i32 { 0u32 } else if row_off_i.to_u32() > max_row_off { max_row_off } else { row_off_i.to_u32() }
+
+    let cm: ControlMode = ControlMode.from_u8((modes & MODE_CTRL_MASK).to_u8())
+    let carrying: bool = !ItemStack.is_empty(inv.carried)
+    let st_type: SortType = SortType.from_u8((sorting & SORT_TYPE_MASK).to_u8())
+    let rev: bool = (sorting & SORT_REVERSE) != 0u32
+
+    for r in 0u32..rows {
+        for c in 0u32..9u32 {
+            let vis_i: u32 = r * 9u32 + c
+            let idx: u64 = ((r + row_off) * 9u32 + c).to_u64()
+            let sr_slot: marrow.Rect = marrow.rect(left + 7.0f32 + c.to_f32() * 18.0f32, top + 18.0f32 + r.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+            let has_e: bool = idx < sorted.len()
+            let entry: TerminalEntry = if has_e { sorted[idx] } else { TerminalEntry { key: ItemKey.empty(), count: 0i64, used_slots: 0u32 } }
+            let iv: marrow.ItemView = if has_e {
+                make_item_view(w.catalog, ItemStack { key: entry.key, count: 1i64 }, false)
+            } else {
+                marrow.item_view_empty()
+            }
+            let flags: u8 = if has_e && entry.count == 0i64 { marrow.SLOT_FLAG_GHOST } else { 0u8 }
+            let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "ts.grid.${vis_i}", iv, flags, sr_slot)
+            if has_e {
+                let lbl: str = format_count(entry.count)
+                let sc: f32 = if lbl.len() >= 3u64 { 0.5f32 } else { 1.0f32 }
+                let tw: f32 = marrow.Ui.measure_text(lbl, 0u8, sc, marrow.GLYPH_FLAG_SHADOW)
+                let lh: f32 = marrow.Ui.line_height(0u8, sc)
+                let tx: f32 = kit_vanilla.snap_px(sr_slot.x + 17.0f32 - tw)
+                let ty: f32 = kit_vanilla.snap_px(sr_slot.y + 17.0f32 - lh)
+                let col: u32 = if entry.count == 0i64 { 0xFF5555FFu32 } else { 0xFFFFFFFFu32 }
+                marrow.Ui.glyph_run("ts.gc.${vis_i}", lbl, tx, ty, 0u8, sc, col, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+            }
+            if !ui_st.search_popup_open {
+                if space_down && (act is .PickupAll || act is .PlaceAll) {
+                    push_c2s(mut ui_st, sess, .TermInteract { key: ItemKey.empty(), action: .SpaceClick, transfer_one: false })
+                } else if map_term_click(act, cm, carrying, shift, ctrl) is .Some((ta, tf)) {
+                    let k: ItemKey = if has_e && entry.count > 0i64 { entry.key } else { ItemKey.empty() }
+                    if carrying || !ItemKey.is_empty(k) {
+                        push_c2s(mut ui_st, sess, .TermInteract { key: k, action: ta, transfer_one: tf })
+                    }
+                }
+            }
+            if marrow.Ui.hit_test(sr_slot) && has_e && !carrying && !ui_st.search_popup_open {
+                set_item_tip(mut tip, w, entry.key, entry.count, entry.used_slots, true, shift, ctrl)
+            }
+        }
+    }
+
+    // Crafting section (Crafting Terminal only).
+    let below_y: f32 = top + 18.0f32 + grid_h
+    if is_crafting {
+        let cy: f32 = below_y + 4.0f32
+        for r in 0u64..3u64 {
+            for c in 0u64..3u64 {
+                let gi: u64 = r * 3u64 + c
+                let cr: marrow.Rect = marrow.rect(left + 25.0f32 + c.to_f32() * 18.0f32, cy + r.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+                let st: ItemStack = craft_grid[gi]
+                let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "ts.craft.${gi}", make_item_view(w.catalog, st, true), 0u8, cr)
+                if WireSlotClick.from_slot_action(act) is .Some(clk) {
+                    push_c2s(mut ui_st, sess, .CraftSlot { slot: gi.to_u8(), click: clk })
+                }
+                if marrow.Ui.hit_test(cr) && !ItemStack.is_empty(st) && !carrying {
+                    set_item_tip(mut tip, w, st.key, st.count, 0u32, false, shift, ctrl)
+                }
+            }
+        }
+        // Clear grid [x] button.
+        let clr_r: marrow.Rect = marrow.rect(left + 81.0f32, cy, 11.0f32, 11.0f32)
+        if draw_side_btn(th, "ts.craft.clear", "x", clr_r, "Clear Crafting Grid", "Returns items to storage", mut tip) {
+            push_c2s(mut ui_st, sess, .CraftClear)
+        }
+        // Crafting arrow.
+        kit_vanilla.mc_progress_arrow_sdk("ts.craft.arrow", if ItemStack.is_empty(craft_result) { 0.0f32 } else { 1.0f32 }, left + 91.0f32, cy + 19.0f32)
+        // Large 26x26 result slot.
+        let rr: marrow.Rect = marrow.rect(left + 121.0f32, cy + 14.0f32, 26.0f32, 26.0f32)
+        let ract: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "ts.craft.out", make_item_view(w.catalog, craft_result, true), 0u8, rr)
+        if WireSlotClick.from_slot_action(ract) is .Some(clk) {
+            push_c2s(mut ui_st, sess, .CraftSlot { slot: 9u8, click: clk })
+        }
+        if marrow.Ui.hit_test(rr) && !ItemStack.is_empty(craft_result) && !carrying {
+            set_item_tip(mut tip, w, craft_result.key, craft_result.count, 0u32, false, shift, ctrl)
+        }
+    }
+
+    // Slot-stats & beacon badge on right margin below scrollbar.
+    let stat_r: marrow.Rect = marrow.rect(left + 173.0f32, below_y + 4.0f32, 14.0f32, 14.0f32)
+    draw_inset_box(stat_r, 0x8B8B8BFFu32)
+    kit_vanilla.mc_label_styled_sdk("ts.stat.i", "i", stat_r.x + 5.0f32, stat_r.y + 3.0f32, 1.0f32, 0xFFFFFFFFu32, true)
+    if marrow.Ui.hit_test(stat_r) {
+        let u: UsageInfo = ui_st.cached_usage
+        let pct: i32 = if u.all_slots > 0i32 { (u.free_slots * 100i32) / u.all_slots } else { 0i32 }
+        tip.active = true
+        tip.title = "All slots: ${u.all_slots}"
+        tip.lines.clear()
+        tip.lines.push("Free slots: ${u.free_slots} (${pct}%)")
+        tip.lines.push("Unique items: ${ui_st.cached_entries.len()}")
+        tip.lines.push("Inventories: ${u.inventories}")
+        tip.mod_name = ""
+    }
+    if beacon_lvl >= 0i32 {
+        let br: marrow.Rect = marrow.rect(left + 173.0f32, below_y + 20.0f32, 14.0f32, 14.0f32)
+        draw_inset_box(br, 0x2B5B6Cu32 * 256u32 + 0xFFu32)
+        kit_vanilla.mc_label_styled_sdk("ts.bcn.i", "${beacon_lvl}", br.x + 4.0f32, br.y + 3.0f32, 1.0f32, 0x55FFFFFFu32, true)
+        if marrow.Ui.hit_test(br) {
+            let sub: str = if w.config.wireless_term_beacon_lvl_cross_dim != -1i32 && beacon_lvl >= w.config.wireless_term_beacon_lvl_cross_dim {
+                "Accessible anywhere (cross-dimension)"
+            } else if w.config.wireless_term_beacon_lvl != -1i32 && beacon_lvl >= w.config.wireless_term_beacon_lvl {
+                "Accessible anywhere in this dimension"
+            } else { "" }
+            set_tip(mut tip, "Beacon level: ${beacon_lvl}", sub)
+        }
+    }
+
+    // Player inventory + floating offhand slot.
+    let inv_y: f32 = if is_crafting { below_y + 62.0f32 } else { below_y + 4.0f32 }
+    draw_player_inv(th, w, sess, inv, left + 7.0f32, inv_y, shift, ctrl, mut ui_st, mut tip)
+
+    let off_panel: marrow.Rect = marrow.rect(left - 26.0f32, inv_y + 64.0f32, 26.0f32, 26.0f32)
+    marrow.Ui.nine_slice(theme.SPR_PANEL_LIGHT, off_panel, 1.0f32, false, 0xFFFFFFFFu32)
+    marrow.Ui.r#region("ts.offhand.excl", off_panel, true)
+    let off_r: marrow.Rect = marrow.rect(off_panel.x + 4.0f32, off_panel.y + 4.0f32, 18.0f32, 18.0f32)
+    let off_st: ItemStack = inv.slots[PLAYER_OFFHAND_SLOT.to_u64()]
+    let off_act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "ts.pinv.40", make_item_view(w.catalog, off_st, true), 0u8, off_r)
+    if WireSlotClick.from_slot_action(off_act) is .Some(clk) {
+        push_c2s(mut ui_st, sess, .PlayerSlot { slot: PLAYER_OFFHAND_SLOT, click: clk })
+    }
+    if marrow.Ui.hit_test(off_r) && !ItemStack.is_empty(off_st) && !carrying {
+        set_item_tip(mut tip, w, off_st.key, off_st.count, 0u32, false, shift, ctrl)
+    }
+
+    // Left-side button column + JEI exclusion rect.
+    let btn_count: u32 = if is_crafting { 7u32 } else { 6u32 }
+    let bx: f32 = left - 20.0f32
+    let by: f32 = top + 5.0f32
+    marrow.Ui.r#region("ts.term.side.excl", marrow.rect(bx - 1.0f32, by - 1.0f32, 21.0f32, btn_count.to_f32() * 18.0f32), true)
+
+    if draw_side_btn(th, "ts.btn.sort", sort_short(st_type), marrow.rect(bx, by, 18.0f32, 16.0f32), sort_tip(st_type), "", mut tip) {
+        let ns: u32 = (sorting & ~SORT_TYPE_MASK) | SortType.to_u8(SortType.next(st_type)).to_u32()
+        push_c2s(mut ui_st, sess, .TermSettings { sorting: ns, search_type: search_type, modes: modes })
+    }
+    if draw_side_btn(th, "ts.btn.dir", if rev { "^" } else { "v" }, marrow.rect(bx, by + 18.0f32, 18.0f32, 16.0f32),
+        if rev { "Order: Ascending" } else { "Order: Descending" }, "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .TermSettings { sorting: sorting ^ SORT_REVERSE, search_type: search_type, modes: modes })
+    }
+    if draw_side_btn(th, "ts.btn.smode", "S", marrow.rect(bx, by + 36.0f32, 18.0f32, 16.0f32),
+        "Search Mode", "Click to configure", mut tip)
+    {
+        ui_st.search_popup_open = !ui_st.search_popup_open
+    }
+    if draw_side_btn(th, "ts.btn.ctrl", ctrl_short(cm), marrow.rect(bx, by + 54.0f32, 18.0f32, 16.0f32),
+        ctrl_tip(cm), "", mut tip)
+    {
+        let nc: u32 = ((ControlMode.to_u8(cm) + 1u8) % 3u8).to_u32()
+        push_c2s(mut ui_st, sess, .TermSettings { sorting: sorting, search_type: search_type, modes: (modes & ~MODE_CTRL_MASK) | nc })
+    }
+    if draw_side_btn(th, "ts.btn.ghost", if ghost_on { "G" } else { "g" }, marrow.rect(bx, by + 72.0f32, 18.0f32, 16.0f32),
+        if ghost_on { "Freeze sorting while holding SHIFT" } else { "Sort while holding SHIFT" }, "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .TermSettings { sorting: sorting ^ SORT_NO_GHOST, search_type: search_type, modes: modes })
+    }
+    if draw_side_btn(th, "ts.btn.tall", if tall { "T" } else { "D" }, marrow.rect(bx, by + 90.0f32, 18.0f32, 16.0f32),
+        if tall { "Terminal Size: Auto" } else { "Terminal Size: Default" }, "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .TermSettings { sorting: sorting, search_type: search_type, modes: modes ^ MODE_TALL })
+    }
+    if is_crafting {
+        let pp: bool = (modes & MODE_PULL_PLAYER) != 0u32
+        if draw_side_btn(th, "ts.btn.pull", if pp { "P+" } else { "P-" }, marrow.rect(bx, by + 108.0f32, 18.0f32, 16.0f32),
+            if pp { "Pull missing items from player inventory" } else { "Don't pull from player inventory" }, "", mut tip)
+        {
+            push_c2s(mut ui_st, sess, .TermSettings { sorting: sorting, search_type: search_type, modes: modes ^ MODE_PULL_PLAYER })
+        }
+    }
+
+    // Search-mode popup menu on Popover layer.
+    if ui_st.search_popup_open {
+        marrow.Ui.push_layer(marrow.UiLayer.Popover)
+        let pr: marrow.Rect = marrow.rect(bx + 16.0f32, by + 36.0f32, 136.0f32, 72.0f32)
+        marrow.Ui.nine_slice(theme.SPR_PANEL_LIGHT, pr, 1.0f32, false, 0xFFFFFFFFu32)
+        marrow.Ui.r#region("ts.smode.pop.excl", pr, true)
+        let a_on: str = if (search_type & SEARCH_AUTO) != 0u32 { "Yes" } else { "No" }
+        let k_on: str = if (search_type & SEARCH_KEEP) != 0u32 { "Yes" } else { "No" }
+        let s_on: str = if (search_type & SEARCH_SYNC) != 0u32 { "Yes" } else { "No" }
+        let m_on: str = if (search_type & SEARCH_NO_SMART) == 0u32 { "Yes" } else { "No" }
+        if kit_vanilla.mc_button_sdk(th, "ts.sm.auto", "Auto Select: ${a_on}", true, marrow.rect(pr.x + 4.0f32, pr.y + 4.0f32, 128.0f32, 14.0f32)) {
+            push_c2s(mut ui_st, sess, .TermSettings { sorting: sorting, search_type: search_type ^ SEARCH_AUTO, modes: modes })
+        }
+        if kit_vanilla.mc_button_sdk(th, "ts.sm.keep", "Keep Search: ${k_on}", true, marrow.rect(pr.x + 4.0f32, pr.y + 20.0f32, 128.0f32, 14.0f32)) {
+            push_c2s(mut ui_st, sess, .TermSettings { sorting: sorting, search_type: search_type ^ SEARCH_KEEP, modes: modes })
+        }
+        if kit_vanilla.mc_button_sdk(th, "ts.sm.sync", "Sync JEI: ${s_on}", true, marrow.rect(pr.x + 4.0f32, pr.y + 36.0f32, 128.0f32, 14.0f32)) {
+            push_c2s(mut ui_st, sess, .TermSettings { sorting: sorting, search_type: search_type ^ SEARCH_SYNC, modes: modes })
+        }
+        if kit_vanilla.mc_button_sdk(th, "ts.sm.smart", "Smart JEI: ${m_on}", true, marrow.rect(pr.x + 4.0f32, pr.y + 52.0f32, 128.0f32, 14.0f32)) {
+            push_c2s(mut ui_st, sess, .TermSettings { sorting: sorting, search_type: search_type ^ SEARCH_NO_SMART, modes: modes })
+        }
+        marrow.Ui.pop_layer()
+    }
+}
+
+priv fn draw_emitter_screen(
+    th: kit_vanilla.VanillaTheme,
+    w: TsWorld,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    vw: f32,
+    vh: f32,
+    shift: bool,
+    ctrl: bool,
+    mut ui_st: TsUiState,
+    mut tip: HoverTip,
+) needs { marrow.Ui } {
+    let em: EmitterState = match TsWorld.node_idx(w, sess.pos) {
+        .Some(i) => w.nodes[i].emitter,
+        .None => EmitterState.new(),
+    }
+    if ui_st.init_rev != sess.screen_rev || ui_st.emitter_last_count != em.count {
+        ui_st.init_rev = sess.screen_rev
+        ui_st.emitter_last_count = em.count
+        ui_st.emitter_text = "${em.count}"
+    }
+    let pw: f32 = 176.0f32
+    let ph: f32 = 166.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "ts.em.panel", "Level Emitter", marrow.rect(left, top, pw, ph))
+
+    // Left-side > / < toggle.
+    let tr: marrow.Rect = marrow.rect(left - 18.0f32, top + 5.0f32, 16.0f32, 16.0f32)
+    marrow.Ui.r#region("ts.em.side.excl", tr, true)
+    if draw_side_btn(th, "ts.em.cmp", if em.less_than { "<" } else { ">" }, tr,
+        if em.less_than { "Emit when less than specified" } else { "Emit when more than specified" }, "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .EmitterSet { count: em.count, less_than: !em.less_than })
+    }
+
+    // + / - amount buttons (Shift switches 1/10/100/1000 -> 1/16/32/64).
+    let steps: [i32; 4] = if shift { [1i32, 16i32, 32i32, 64i32] } else { [1i32, 10i32, 100i32, 1000i32] }
+    let xs: [f32; 4] = [18.0f32, 42.0f32, 72.0f32, 108.0f32]
+    let ws: [f32; 4] = [22.0f32, 28.0f32, 34.0f32, 42.0f32]
+    for i in 0u64..4u64 {
+        let d: i32 = steps[i]
+        if kit_vanilla.mc_button_sdk(th, "ts.em.p.${i}", "+${d}", true, marrow.rect(left + xs[i], top + 18.0f32, ws[i], 14.0f32)) {
+            let nc: i64 = em.count.to_i64() + d.to_i64()
+            let clamped: i32 = if nc > std.i32.MAX.to_i64() { std.i32.MAX } else { nc.to_i32() }
+            push_c2s(mut ui_st, sess, .EmitterSet { count: clamped, less_than: em.less_than })
+        }
+        if kit_vanilla.mc_button_sdk(th, "ts.em.m.${i}", "-${d}", true, marrow.rect(left + xs[i], top + 56.0f32, ws[i], 14.0f32)) {
+            let nc: i64 = em.count.to_i64() - d.to_i64()
+            let clamped: i32 = if nc < 0i64 { 0i32 } else { nc.to_i32() }
+            push_c2s(mut ui_st, sess, .EmitterSet { count: clamped, less_than: em.less_than })
+        }
+    }
+
+    // Phantom filter slot + numeric input.
+    let fr: marrow.Rect = marrow.rect(left + 36.0f32, top + 35.0f32, 18.0f32, 18.0f32)
+    let fst: ItemStack = if ItemKey.is_valid(em.filter) { ItemStack { key: em.filter, count: 1i64 } } else { ItemStack.empty() }
+    let fact: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "ts.em.slot", make_item_view(w.catalog, fst, false), marrow.SLOT_FLAG_GHOST, fr)
+    if WireSlotClick.from_slot_action(fact) is .Some(clk) {
+        push_c2s(mut ui_st, sess, .EmitterSlot { right_click: clk.kind == 1u8 || clk.kind == 3u8 })
+    }
+    if marrow.Ui.hit_test(fr) && !ItemStack.is_empty(fst) && ItemStack.is_empty(inv.carried) {
+        set_item_tip(mut tip, w, fst.key, 1i64, 0u32, false, shift, ctrl)
+    }
+
+    let er: marrow.Rect = marrow.rect(left + 62.0f32, top + 37.0f32, 88.0f32, 14.0f32)
+    let ir: marrow.InputResult = marrow.Ui.text_edit("ts.em.amt", ui_st.emitter_text, "0", 12u32, er, 0u8)
+    if ir.focused { ui_st.text_focused = true }
+    if ir.changed {
+        ui_st.emitter_text = ir.value.clone()
+        let parsed: i64 = std.num.parse_i64(ir.value.trim()) ?? -1i64
+        if parsed >= 0i64 && parsed <= std.i32.MAX.to_i64() {
+            ui_st.emitter_last_count = parsed.to_i32()
+            push_c2s(mut ui_st, sess, .EmitterSet { count: parsed.to_i32(), less_than: em.less_than })
+        }
+    }
+
+    draw_player_inv(th, w, sess, inv, left + 7.0f32, top + 74.0f32, shift, ctrl, mut ui_st, mut tip)
+}
+
+priv fn draw_link_screen(
+    th: kit_vanilla.VanillaTheme,
+    w: TsWorld,
+    sess: PlayerSession,
+    player_uuid: Uuid128,
+    vw: f32,
+    vh: f32,
+    mut ui_st: TsUiState,
+    mut tip: HoverTip,
+) needs { marrow.Ui } {
+    let cc: CableConnState = match TsWorld.node_idx(w, sess.pos) {
+        .Some(i) => w.nodes[i].cable_conn,
+        .None => CableConnState.new(),
+    }
+    let pw: f32 = 186.0f32
+    let ph: f32 = 166.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "ts.lnk.panel", "Inventory Link", marrow.rect(left, top, pw, ph))
+    let bl: i32 = if cc.beacon_level < 0i32 { 0i32 } else { cc.beacon_level }
+    kit_vanilla.mc_label_sdk(th, "ts.lnk.bl", "Beacon Level: ${bl}", left + 8.0f32, top + 18.0f32)
+
+    // Create row: name box + Pub/Prv + '+' button.
+    let nr: marrow.Rect = marrow.rect(left + 8.0f32, top + 30.0f32, 114.0f32, 14.0f32)
+    let ir: marrow.InputResult = marrow.Ui.text_edit("ts.lnk.name", ui_st.link_name, "Channel name...",
+        MAX_CHANNEL_NAME_BYTES.to_u32(), nr, 0u8)
+    if ir.focused { ui_st.text_focused = true }
+    if ir.changed { ui_st.link_name = ir.value.clone() }
+    if draw_side_btn(th, "ts.lnk.pub", if ui_st.link_public { "Pub" } else { "Prv" },
+        marrow.rect(left + 125.0f32, top + 30.0f32, 32.0f32, 14.0f32),
+        if ui_st.link_public { "Public Channel" } else { "Private Channel" }, "", mut tip)
+    {
+        ui_st.link_public = !ui_st.link_public
+    }
+    if draw_side_btn(th, "ts.lnk.add", "+", marrow.rect(left + 160.0f32, top + 30.0f32, 18.0f32, 14.0f32),
+        "Create Channel", "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .LinkCreate { is_public: ui_st.link_public, name: ui_st.link_name.clone() })
+        ui_st.link_name = ""
+    }
+
+    // Accessible channels list inside one recessed inset well.
+    let vis: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..w.remote.channels.len() {
+        if LinkChannel.can_access(w.remote.channels[i], player_uuid) {
+            vis.push(i)
+        }
+    }
+    let well_r: marrow.Rect = marrow.rect(left + 8.0f32, top + 48.0f32, 156.0f32, 92.0f32)
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "ts.lnk.well", well_r)
+    let row_h: f32 = 14.0f32
+    let content_h: f32 = vis.len().to_f32() * row_h
+    let track: marrow.Rect = marrow.rect(left + 166.0f32, top + 48.0f32, 12.0f32, 92.0f32)
+    ui_st.link_scroll_y = kit_vanilla.chunky_scrollbar(th, "ts.lnk.scr", track, well_r, content_h, inner.h, row_h)
+    marrow.Ui.push_clip(inner)
+    for vi in 0u64..vis.len() {
+        let ci: u64 = vis[vi]
+        let ry: f32 = inner.y + vi.to_f32() * row_h - ui_st.link_scroll_y
+        if ry + row_h < inner.y || ry > inner.y + inner.h { continue }
+        let rr: marrow.Rect = marrow.rect(inner.x, ry, inner.w, row_h)
+        let cid: Uuid128 = w.remote.channels[ci].id
+        let sel: bool = cid == cc.channel
+        let pfx: str = if w.remote.channels[ci].is_public { "[P] " } else { "[L] " }
+        let lbl: str = "${pfx}${w.remote.channels[ci].display_name}"
+        if kit_vanilla.mc_list_row_sdk(th, "ts.lnk.r.${vi}", lbl, sel, rr) {
+            push_c2s(mut ui_st, sess, .LinkSelect { id: cid })
+        }
+        if marrow.Ui.hit_test(rr) {
+            let is_self: bool = !Uuid128.is_nil(player_uuid) && w.remote.channels[ci].owner == player_uuid
+            let onm: str = w.remote.channels[ci].owner_name.clone()
+            let sub: str = if is_self { "Owner: ${onm} (You)" } else if onm.is_empty() { "Owner: Unknown" } else { "Owner: ${onm}" }
+            set_tip(mut tip, w.remote.channels[ci].display_name, sub)
+        }
+    }
+    marrow.Ui.pop_clip()
+
+    // Footer edit/delete buttons for owned selected channel.
+    if RemoteConnections.find_idx(w.remote, cc.channel) is .Some(si) {
+        let owned: bool = !Uuid128.is_nil(player_uuid) && w.remote.channels[si].owner == player_uuid
+        let cur_pub: bool = w.remote.channels[si].is_public
+        if kit_vanilla.mc_button_sdk(th, "ts.lnk.tog", if cur_pub { "Make Private" } else { "Make Public" }, owned,
+            marrow.rect(left + 8.0f32, top + 144.0f32, 92.0f32, 15.0f32))
+        {
+            push_c2s(mut ui_st, sess, .LinkEdit { id: cc.channel, is_public: !cur_pub })
+        }
+        if kit_vanilla.mc_button_sdk(th, "ts.lnk.del", "Delete", owned,
+            marrow.rect(left + 106.0f32, top + 144.0f32, 72.0f32, 15.0f32))
+        {
+            push_c2s(mut ui_st, sess, .LinkRemove { id: cc.channel })
+        }
+    }
+}
+
+priv fn draw_item_filter_screen(
+    th: kit_vanilla.VanillaTheme,
+    w: TsWorld,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    vw: f32,
+    vh: f32,
+    shift: bool,
+    ctrl: bool,
+    mut ui_st: TsUiState,
+    mut tip: HoverTip,
+) needs { marrow.Ui } {
+    let mid: u32 = match sess.filter_host {
+        .PlayerSlot { slot } => if slot.to_u64() < PLAYER_INV_SLOTS { inv.slots[slot.to_u64()].key.meta_id } else { 0u32 },
+        .BlockFilterAt { pos } => match w.block_filters.get_view(pos) {
+            .Some(bf) => bf.filter_item.key.meta_id,
+            .None => 0u32,
+        },
+    }
+    let d: SimpleFilterData = lookup_simple_filter(w.components, mid)
+    let pw: f32 = 176.0f32
+    let ph: f32 = 166.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "ts.if.panel", "Item Filter", marrow.rect(left, top, pw, ph))
+
+    marrow.Ui.r#region("ts.if.side.excl", marrow.rect(left - 21.0f32, top + 4.0f32, 21.0f32, 36.0f32), true)
+    if draw_side_btn(th, "ts.if.allow", if d.allow_list { "A" } else { "D" },
+        marrow.rect(left - 20.0f32, top + 5.0f32, 18.0f32, 16.0f32),
+        if d.allow_list { "Allow matching" } else { "Reject matching" }, "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .FilterToggle { which: 1u8, value: !d.allow_list })
+    }
+    if draw_side_btn(th, "ts.if.nbt", if d.match_comp { "C+" } else { "C-" },
+        marrow.rect(left - 20.0f32, top + 23.0f32, 18.0f32, 16.0f32),
+        if d.match_comp { "Match Components" } else { "Don't match Components" }, "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .FilterToggle { which: 0u8, value: !d.match_comp })
+    }
+
+    for r in 0u64..3u64 {
+        for c in 0u64..3u64 {
+            let si: u64 = r * 3u64 + c
+            let sr: marrow.Rect = marrow.rect(left + 61.0f32 + c.to_f32() * 18.0f32, top + 17.0f32 + r.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+            let k: ItemKey = d.slots[si]
+            let st: ItemStack = if k.hash != 0u64 { ItemStack { key: k, count: 1i64 } } else { ItemStack.empty() }
+            let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "ts.if.s.${si}", make_item_view(w.catalog, st, false), marrow.SLOT_FLAG_GHOST, sr)
+            if WireSlotClick.from_slot_action(act) is .Some(clk) {
+                push_c2s(mut ui_st, sess, .FilterSlot { slot: si.to_u8(), right_click: clk.kind == 1u8 || clk.kind == 3u8 })
+            }
+            if marrow.Ui.hit_test(sr) && !ItemStack.is_empty(st) && ItemStack.is_empty(inv.carried) {
+                set_item_tip(mut tip, w, k, 1i64, 0u32, false, shift, ctrl)
+            }
+        }
+    }
+    draw_player_inv(th, w, sess, inv, left + 7.0f32, top + 74.0f32, shift, ctrl, mut ui_st, mut tip)
+}
+
+priv fn draw_tag_filter_screen(
+    th: kit_vanilla.VanillaTheme,
+    w: TsWorld,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    vw: f32,
+    vh: f32,
+    shift: bool,
+    ctrl: bool,
+    mut ui_st: TsUiState,
+    mut tip: HoverTip,
+) needs { marrow.Ui } {
+    let mid: u32 = match sess.filter_host {
+        .PlayerSlot { slot } => if slot.to_u64() < PLAYER_INV_SLOTS { inv.slots[slot.to_u64()].key.meta_id } else { 0u32 },
+        .BlockFilterAt { pos } => match w.block_filters.get_view(pos) {
+            .Some(bf) => bf.filter_item.key.meta_id,
+            .None => 0u32,
+        },
+    }
+    let d: TagFilterData = lookup_tag_filter(w.components, mid)
+    let pw: f32 = 196.0f32
+    let ph: f32 = 178.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "ts.tf.panel", "Tag Item Filter", marrow.rect(left, top, pw, ph))
+
+    let ar: marrow.Rect = marrow.rect(left - 18.0f32, top + 5.0f32, 16.0f32, 16.0f32)
+    marrow.Ui.r#region("ts.tf.side.excl", ar, true)
+    if draw_side_btn(th, "ts.tf.allow", if d.allow_list { "A" } else { "D" }, ar,
+        if d.allow_list { "Allow matching" } else { "Reject matching" }, "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .FilterToggle { which: 1u8, value: !d.allow_list })
+    }
+
+    // Sample phantom slot.
+    let sr: marrow.Rect = marrow.rect(left + 7.0f32, top + 18.0f32, 18.0f32, 18.0f32)
+    let sst: ItemStack = if ItemKey.is_valid(sess.tag_sample) { ItemStack { key: sess.tag_sample, count: 1i64 } } else { ItemStack.empty() }
+    let sact: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "ts.tf.sample", make_item_view(w.catalog, sst, false), marrow.SLOT_FLAG_GHOST, sr)
+    if WireSlotClick.from_slot_action(sact) is .Some(clk) {
+        push_c2s(mut ui_st, sess, .TagSampleSlot { right_click: clk.kind == 1u8 || clk.kind == 3u8 })
+        ui_st.tag_sel_left = -1i32
+    }
+
+    let item_tags: Vec<str> = TagIndex.known_tags_of(w.tags, sess.tag_sample.hash)
+    let lw: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "ts.tf.lw", marrow.rect(left + 28.0f32, top + 18.0f32, 70.0f32, 46.0f32))
+    marrow.Ui.push_clip(lw)
+    for i in 0u64..item_tags.len() {
+        let ry: f32 = lw.y + i.to_f32() * 11.0f32
+        if ry > lw.y + lw.h { break }
+        if kit_vanilla.mc_list_row_sdk(th, "ts.tf.l.${i}", item_tags[i], ui_st.tag_sel_left == i.to_i32(), marrow.rect(lw.x, ry, lw.w, 11.0f32)) {
+            ui_st.tag_sel_left = i.to_i32()
+        }
+    }
+    marrow.Ui.pop_clip()
+
+    if kit_vanilla.mc_button_sdk(th, "ts.tf.add", "+", ui_st.tag_sel_left >= 0i32 && ui_st.tag_sel_left.to_u64() < item_tags.len(),
+        marrow.rect(left + 100.0f32, top + 20.0f32, 14.0f32, 14.0f32))
+    {
+        let t: str = item_tags[ui_st.tag_sel_left.to_u64()].clone()
+        push_c2s(mut ui_st, sess, .TagFilterEdit { add: true, tag_id: move t })
+        ui_st.tag_sel_left = -1i32
+    }
+    if kit_vanilla.mc_button_sdk(th, "ts.tf.rem", "-", ui_st.tag_sel_right >= 0i32 && ui_st.tag_sel_right.to_u64() < d.tags.len(),
+        marrow.rect(left + 100.0f32, top + 38.0f32, 14.0f32, 14.0f32))
+    {
+        let t: str = d.tags[ui_st.tag_sel_right.to_u64()].clone()
+        push_c2s(mut ui_st, sess, .TagFilterEdit { add: false, tag_id: move t })
+        ui_st.tag_sel_right = -1i32
+    }
+
+    let rw: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "ts.tf.rw", marrow.rect(left + 116.0f32, top + 18.0f32, 72.0f32, 46.0f32))
+    marrow.Ui.push_clip(rw)
+    for i in 0u64..d.tags.len() {
+        let ry: f32 = rw.y + i.to_f32() * 11.0f32
+        if ry > rw.y + rw.h { break }
+        let rr: marrow.Rect = marrow.rect(rw.x, ry, rw.w, 11.0f32)
+        if kit_vanilla.mc_list_row_sdk(th, "ts.tf.r.${i}", d.tags[i], ui_st.tag_sel_right == i.to_i32(), rr) {
+            ui_st.tag_sel_right = i.to_i32()
+        }
+        if marrow.Ui.hit_test(rr) { set_tip(mut tip, "#${d.tags[i]}", "") }
+    }
+    marrow.Ui.pop_clip()
+
+    // Exact tag ID input box.
+    let tr: marrow.Rect = marrow.rect(left + 7.0f32, top + 67.0f32, 144.0f32, 13.0f32)
+    let ir: marrow.InputResult = marrow.Ui.text_edit("ts.tf.inp", ui_st.tag_input, "minecraft:planks",
+        MAX_TAG_ID_BYTES.to_u32(), tr, 0u8)
+    if ir.focused { ui_st.text_focused = true }
+    if ir.changed { ui_st.tag_input = ir.value.clone() }
+    let valid_in: bool = is_valid_mc_id(ui_st.tag_input.trim())
+    if (kit_vanilla.mc_button_sdk(th, "ts.tf.addtxt", "Add", valid_in, marrow.rect(left + 154.0f32, top + 67.0f32, 34.0f32, 13.0f32))
+        || (ir.submitted && valid_in))
+    {
+        push_c2s(mut ui_st, sess, .TagFilterEdit { add: true, tag_id: ui_st.tag_input.trim() })
+        ui_st.tag_input = ""
+    }
+
+    draw_player_inv(th, w, sess, inv, left + 17.0f32, top + 84.0f32, shift, ctrl, mut ui_st, mut tip)
+}
+
+priv fn draw_configurator_screen(
+    th: kit_vanilla.VanillaTheme,
+    w: TsWorld,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    vw: f32,
+    vh: f32,
+    shift: bool,
+    ctrl: bool,
+    mut ui_st: TsUiState,
+    mut tip: HoverTip,
+) needs { marrow.Ui } {
+    let bf: BlockFilter = match w.block_filters.get_view(sess.pos) {
+        .Some(v) => BlockFilter.clone_filter(v),
+        .None => BlockFilter.new(sess.pos),
+    }
+    let pw: f32 = 176.0f32
+    let ph: f32 = 166.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "ts.cfg.panel", "Inventory Configurator", marrow.rect(left, top, pw, ph))
+
+    let bx: f32 = left - 20.0f32
+    let by: f32 = top + 5.0f32
+    marrow.Ui.r#region("ts.cfg.side.excl", marrow.rect(bx - 1.0f32, by - 1.0f32, 21.0f32, 126.0f32), true)
+
+    let p_lbl: str = match bf.priority {
+        .Lowest => "--",
+        .Low => "-",
+        .Normal => "=",
+        .High => "+",
+        .Highest => "++",
+    }
+    if draw_side_btn(th, "ts.cfg.prio", p_lbl, marrow.rect(bx, by, 18.0f32, 16.0f32),
+        "Priority: ${Priority.label(bf.priority)}", "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .ConfigButton { mode: 0u8, arg: Priority.to_u8(Priority.next(bf.priority)) })
+    }
+    if draw_side_btn(th, "ts.cfg.addc", "B+", marrow.rect(bx, by + 18.0f32, 18.0f32, 16.0f32),
+        "Add Connected Blocks", "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .ConfigButton { mode: 1u8, arg: 0u8 })
+    }
+    if draw_side_btn(th, "ts.cfg.remc", "B-", marrow.rect(bx, by + 36.0f32, 18.0f32, 16.0f32),
+        "Remove All Connected Blocks", "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .ConfigButton { mode: 2u8, arg: 0u8 })
+    }
+    let s_lbl: str = match bf.side { 0u8 => "D", 1u8 => "U", 2u8 => "N", 3u8 => "S", 4u8 => "W", _ => "E" }
+    if draw_side_btn(th, "ts.cfg.side", s_lbl, marrow.rect(bx, by + 54.0f32, 18.0f32, 16.0f32),
+        "Side: ${face_label(bf.side)}", "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .ConfigButton { mode: 3u8, arg: (bf.side + 1u8) % 6u8 })
+    }
+    if draw_side_btn(th, "ts.cfg.skip", if bf.skip { "SK" } else { "IN" }, marrow.rect(bx, by + 72.0f32, 18.0f32, 16.0f32),
+        if bf.skip { "Exclude from Inventory Connectors" } else { "Include in Inventory Connectors" }, "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .ConfigButton { mode: 4u8, arg: if bf.skip { 0u8 } else { 1u8 } })
+    }
+    if draw_side_btn(th, "ts.cfg.keep", if bf.keep_last { "K1" } else { "K0" }, marrow.rect(bx, by + 90.0f32, 18.0f32, 16.0f32),
+        if bf.keep_last { "Keep last item in slot" } else { "Don't keep last item in slot" }, "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .ConfigButton { mode: 5u8, arg: if bf.keep_last { 0u8 } else { 1u8 } })
+    }
+    if draw_side_btn(th, "ts.cfg.clr", "X", marrow.rect(bx, by + 108.0f32, 18.0f32, 16.0f32),
+        "Clear Configuration", "", mut tip)
+    {
+        push_c2s(mut ui_st, sess, .ConfigButton { mode: 7u8, arg: 0u8 })
+    }
+
+    // Single filter-item slot.
+    let fr: marrow.Rect = marrow.rect(left + 79.0f32, top + 28.0f32, 18.0f32, 18.0f32)
+    let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "ts.cfg.slot", make_item_view(w.catalog, bf.filter_item, true), 0u8, fr)
+    if WireSlotClick.from_slot_action(act) is .Some(clk) {
+        push_c2s(mut ui_st, sess, .ConfigSlot { click: clk })
+    }
+    if marrow.Ui.hit_test(fr) && !ItemStack.is_empty(bf.filter_item) && ItemStack.is_empty(inv.carried) {
+        set_item_tip(mut tip, w, bf.filter_item.key, 1i64, 0u32, false, shift, ctrl)
+    }
+    kit_vanilla.mc_label_sdk(th, "ts.cfg.info",
+        "${Priority.label(bf.priority)} | ${face_label(bf.side)} | Blocks: ${bf.connected.len()}",
+        left + 8.0f32, top + 54.0f32)
+
+    draw_player_inv(th, w, sess, inv, left + 7.0f32, top + 74.0f32, shift, ctrl, mut ui_st, mut tip)
+}
+
+priv fn draw_cabinet_screen(
+    th: kit_vanilla.VanillaTheme,
+    w: TsWorld,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    vw: f32,
+    vh: f32,
+    shift: bool,
+    ctrl: bool,
+    mut ui_st: TsUiState,
+    mut tip: HoverTip,
+) needs { marrow.Ui } {
+    let pw: f32 = 194.0f32
+    let ph: f32 = 204.0f32
+    let left: f32 = kit_vanilla.snap_px((vw - pw) * 0.5f32)
+    let top: f32 = kit_vanilla.snap_px((vh - ph) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "ts.cab.panel", "Filing Cabinet", marrow.rect(left, top, pw, ph))
+
+    let used: u32 = match w.cabinets.get_view(sess.pos) {
+        .Some(fc) => fc.used_count,
+        .None => 0u32,
+    }
+    kit_vanilla.mc_label_sdk(th, "ts.cab.cnt", "${used}/512", left + 126.0f32, top + 6.0f32)
+
+    let total_rows: u32 = 57u32 // ceil(512 / 9) = 57 (slot 512 is locked)
+    let grid_h: f32 = 90.0f32
+    let content_h: f32 = total_rows.to_f32() * 18.0f32
+    let area: marrow.Rect = marrow.rect(left + 7.0f32, top + 18.0f32, 162.0f32, grid_h)
+    let track: marrow.Rect = marrow.rect(left + 174.0f32, top + 18.0f32, 12.0f32, grid_h)
+    ui_st.cab_scroll_y = kit_vanilla.chunky_scrollbar(th, "ts.cab.scr", track, area, content_h, grid_h, 18.0f32)
+    let max_off: u32 = total_rows - FILING_CABINET_ROWS
+    let ro_i: i32 = ((ui_st.cab_scroll_y + 9.0f32) / 18.0f32).to_i32()
+    let row_off: u32 = if ro_i < 0i32 { 0u32 } else if ro_i.to_u32() > max_off { max_off } else { ro_i.to_u32() }
+
+    for r in 0u32..FILING_CABINET_ROWS {
+        for c in 0u32..9u32 {
+            let vi: u32 = r * 9u32 + c
+            let slot: u64 = ((r + row_off) * 9u32 + c).to_u64()
+            let sr: marrow.Rect = marrow.rect(left + 7.0f32 + c.to_f32() * 18.0f32, top + 18.0f32 + r.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+            if slot >= FILING_CABINET_SLOTS {
+                draw_inset_box(sr, 0x4A4A4AFFu32)
+                kit_vanilla.mc_label_styled_sdk("ts.cab.lk", "X", sr.x + 6.0f32, sr.y + 5.0f32, 1.0f32, 0x222222FFu32, false)
+                continue
+            }
+            let st: ItemStack = match w.cabinets.get_view(sess.pos) {
+                .Some(fc) => FilingCabinet.get(fc, slot),
+                .None => ItemStack.empty(),
+            }
+            let act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "ts.cab.s.${vi}", make_item_view(w.catalog, st, false), 0u8, sr)
+            if WireSlotClick.from_slot_action(act) is .Some(clk) {
+                push_c2s(mut ui_st, sess, .CabinetSlot { slot: slot.to_u16(), click: clk })
+            }
+            if marrow.Ui.hit_test(sr) && !ItemStack.is_empty(st) && ItemStack.is_empty(inv.carried) {
+                set_item_tip(mut tip, w, st.key, 1i64, 0u32, false, shift, ctrl)
+            }
+        }
+    }
+    draw_player_inv(th, w, sess, inv, left + 7.0f32, top + 112.0f32, shift, ctrl, mut ui_st, mut tip)
+}
+
+/// Renders the active `tomsstorage` GUI (if any), plus in-game Configurator HUD & actionbar toast.
+pub fn render_hud_2d(
+    w: TsWorld,
+    sess: PlayerSession,
+    inv: PlayerInv,
+    player_uuid: Uuid128,
+    held_main: ItemStack,
+    held_off: ItemStack,
+    now_tick: u64,
+    vanilla_screen_open: bool,
+    hud_hidden: bool,
+    mut ui_st: TsUiState,
+) -> bool needs { marrow.Ui, marrow.Input } {
+    let (vw, vh) = marrow.Ui.viewport()
+    if !(vw > 16.0f32) || !(vh > 16.0f32) { return false }
+
+    if ui_st.request_blur {
+        marrow.Ui.set_focus(0u64)
+        ui_st.request_blur = false
+    }
+    ui_st.text_focused = false
+
+    // Active mod screen.
+    if sess.screen_id != SCREEN_NONE {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+        let mods: u8 = marrow.Input.mods_mask()
+        let shift: bool = (mods & marrow.MOD_SHIFT) != 0u8
+        let ctrl: bool = (mods & marrow.MOD_CTRL) != 0u8
+        let space_down: bool = marrow.Input.key_down(marrow.KEY_SPACE)
+        let tip: HoverTip = HoverTip.none()
+
+        // Dimmed translucent backdrop (does not block JEI side overlays).
+        marrow.Ui.push_layer(marrow.UiLayer.Bg)
+        fill_rect(marrow.rect(0.0f32, 0.0f32, vw, vh), 0x00000080u32)
+        marrow.Ui.pop_layer()
+
+        if sess.screen_id == SCREEN_STORAGE_TERMINAL {
+            draw_terminal_screen(th, w, sess, inv, vw, vh, false, shift, ctrl, space_down, mut ui_st, mut tip)
+        } else if sess.screen_id == SCREEN_CRAFTING_TERMINAL {
+            draw_terminal_screen(th, w, sess, inv, vw, vh, true, shift, ctrl, space_down, mut ui_st, mut tip)
+        } else if sess.screen_id == SCREEN_LEVEL_EMITTER {
+            draw_emitter_screen(th, w, sess, inv, vw, vh, shift, ctrl, mut ui_st, mut tip)
+        } else if sess.screen_id == SCREEN_INVENTORY_LINK {
+            draw_link_screen(th, w, sess, player_uuid, vw, vh, mut ui_st, mut tip)
+        } else if sess.screen_id == SCREEN_ITEM_FILTER {
+            draw_item_filter_screen(th, w, sess, inv, vw, vh, shift, ctrl, mut ui_st, mut tip)
+        } else if sess.screen_id == SCREEN_TAG_FILTER {
+            draw_tag_filter_screen(th, w, sess, inv, vw, vh, shift, ctrl, mut ui_st, mut tip)
+        } else if sess.screen_id == SCREEN_INV_CONFIGURATOR {
+            draw_configurator_screen(th, w, sess, inv, vw, vh, shift, ctrl, mut ui_st, mut tip)
+        } else if sess.screen_id == SCREEN_FILING_CABINET {
+            draw_cabinet_screen(th, w, sess, inv, vw, vh, shift, ctrl, mut ui_st, mut tip)
+        }
+
+        // Carried cursor stack on Drag layer.
+        if !ItemStack.is_empty(inv.carried) {
+            let (mx, my) = marrow.Input.mouse_pos()
+            marrow.Ui.push_layer(marrow.UiLayer.Drag)
+            let cr: marrow.Rect = marrow.rect(kit_vanilla.snap_px(mx - 8.0f32), kit_vanilla.snap_px(my - 8.0f32), 16.0f32, 16.0f32)
+            marrow.Ui.item("ts.carried", make_item_view(w.catalog, inv.carried, true), cr)
+            marrow.Ui.pop_layer()
+        } else if tip.active {
+            marrow.Ui.push_layer(marrow.UiLayer.Tooltip)
+            let colors: Vec<u32> = Vec.filled<u32>(tip.lines.len(), 0xAAAAAAFFu32)
+            kit_vanilla.draw_mc_tooltip_sdk("ts.tip", tip.title, tip.lines.view_of(), colors.view_of(), tip.mod_name)
+            marrow.Ui.pop_layer()
+        }
+        return true
+    }
+
+    // Never leak in-game HUD overlays onto TitleScreen, PauseScreen, ChatScreen, or F1-hidden HUD.
+    if vanilla_screen_open || hud_hidden {
+        return false
+    }
+
+    let drew: bool = false
+    // Configurator HUD overlay (sharp translucent F3/Jade-style plate, top-left).
+    let cfg_h: u64 = ts_hash(ITM_CONFIGURATOR)
+    let cfg_st: ItemStack = if held_main.key.hash == cfg_h { held_main }
+        else if held_off.key.hash == cfg_h { held_off }
+        else { ItemStack.empty() }
+    if !ItemStack.is_empty(cfg_st) {
+        let cd: ConfiguratorData = lookup_configurator(w.components, cfg_st.key.meta_id)
+        let l1: str = if cd.is_bound {
+            "Configuring: ${cd.bound.x}, ${cd.bound.y}, ${cd.bound.z}"
+        } else {
+            "Inventory Configurator"
+        }
+        let l2: str = if cd.mass_select {
+            "Area select: LMB finish, Sneak+LMB abort"
+        } else if cd.selecting {
+            "RMB block to toggle, RMB air to finish"
+        } else {
+            "RMB block to configure"
+        }
+        let w1: f32 = marrow.Ui.measure_text(l1, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
+        let w2: f32 = marrow.Ui.measure_text(l2, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
+        let bw: f32 = (if w1 > w2 { w1 } else { w2 }) + 10.0f32
+        let pr: marrow.Rect = marrow.rect(6.0f32, 6.0f32, bw, 26.0f32)
+        fill_rect(pr, 0x00000094u32)
+        frame_1px(pr, 0x3A3A42FFu32)
+        kit_vanilla.mc_label_styled_sdk("ts.chud.1", l1, 11.0f32, 10.0f32, 1.0f32, 0xFFFFFFFFu32, true)
+        kit_vanilla.mc_label_styled_sdk("ts.chud.2", l2, 11.0f32, 20.0f32, 1.0f32, 0xCCCCCCFFu32, true)
+        drew = true
+    }
+
+    // Transient actionbar overlay toast (until GAP-10 WorldWrite.send_message lands).
+    if !ui_st.toast_text.is_empty() && now_tick <= ui_st.toast_until_tick {
+        let tw: f32 = marrow.Ui.measure_text(ui_st.toast_text, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
+        let tx: f32 = kit_vanilla.snap_px((vw - tw) * 0.5f32)
+        let ty: f32 = kit_vanilla.snap_px(vh - 68.0f32)
+        let tr: marrow.Rect = marrow.rect(tx - 4.0f32, ty - 2.0f32, tw + 8.0f32, 13.0f32)
+        fill_rect(tr, 0x00000094u32)
+        kit_vanilla.mc_label_styled_sdk("ts.toast", ui_st.toast_text, tx, ty, 1.0f32, 0xFFFFFFFFu32, true)
+        drew = true
+    }
+    drew
+}

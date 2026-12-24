@@ -1,0 +1,27 @@
+{
+  "variants": {
+    "facing=north": {
+      "model": "toms_storage:block/crafting_terminal"
+    },
+    "facing=south": {
+      "model": "toms_storage:block/crafting_terminal",
+      "y": 180
+    },
+    "facing=west": {
+      "model": "toms_storage:block/crafting_terminal",
+      "y": 270
+    },
+    "facing=east": {
+      "model": "toms_storage:block/crafting_terminal",
+      "y": 90
+    },
+    "facing=up": {
+      "model": "toms_storage:block/crafting_terminal",
+      "x": 270
+    },
+    "facing=down": {
+      "model": "toms_storage:block/crafting_terminal",
+      "x": 90
+    }
+  }
+}
