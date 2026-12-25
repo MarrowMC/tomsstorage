@@ -326,19 +326,34 @@ pub fn is_session_valid(w: TsWorld, sess: PlayerSession, caller: CallerCtx, inv:
     false
 }
 
-/// Evaluates an upstream-syntax terminal search query against `entry`:
-/// - `|` separates OR clauses.
-/// - spaces separate AND terms.
-/// - `@mod` matches namespace substring.
-/// - `#tag` matches exact `ns:path` / `minecraft:<tag>` / `c:<tag>` via `TagIndex` AND substring on known tag names (full tag-name list awaits GAP-06).
-/// - `$comp` matches component-bearing stacks (`meta_id != 0`; matches mod-owned MCP1 key names; vanilla component text awaits GAP-09).
-/// - plain term matches lowercase display name or registry ID substring.
+/// Evaluates an upstream-syntax terminal search query against `entry` without live tooltip/tag extras.
 pub fn matches_search_query(
     query: str,
     entry: TerminalEntry,
     cat: ItemCatalog,
     tags: TagIndex,
     comps: component.ComponentInternTable,
+) -> bool {
+    let empty_tags: [str; 0] = []
+    matches_search_query_ex(query, entry, cat, tags, comps, "", "", empty_tags)
+}
+
+/// Evaluates an upstream-syntax terminal search query against `entry`:
+/// - `|` separates OR clauses.
+/// - spaces separate AND terms.
+/// - `@mod` matches namespace or resolved mod display name (`Core.mod_name_for_namespace`).
+/// - `#tag` matches exact `ns:path` / `minecraft:<tag>` / `c:<tag>` AND substring on `TagIndex` + `Data.entry_tags`.
+/// - `$term` matches component keys (`MCP1` / `component_export`) and tooltip lines (`Ui.item_tooltip_lines`).
+/// - plain term matches lowercase display name, registry ID, or tooltip text (including custom names and enchantments).
+pub fn matches_search_query_ex(
+    query: str,
+    entry: TerminalEntry,
+    cat: ItemCatalog,
+    tags: TagIndex,
+    comps: component.ComponentInternTable,
+    tooltip_lower: str,
+    comp_lower: str,
+    extra_tags: [str],
 ) -> bool {
     let trimmed: str = query.trim()
     if trimmed.is_empty() { return true }
@@ -357,7 +372,10 @@ pub fn matches_search_query(
             let tb: [u8] = t
             if tb[0u64] == '@' {
                 let sub: str = std.text.from_utf8_slice(tb[1u64..tb.len()]) ?? ""
-                if !sub.is_empty() && !ItemCatalog.ns_of(cat, entry.key.hash).contains(sub) {
+                if !sub.is_empty()
+                    && !ItemCatalog.ns_of(cat, entry.key.hash).contains(sub)
+                    && !ItemCatalog.mod_name_lower_of(cat, entry.key.hash).contains(sub)
+                {
                     all_ok = false
                     break
                 }
@@ -382,23 +400,35 @@ pub fn matches_search_query(
                         }
                     }
                     if !hit {
+                        for ei in 0u64..extra_tags.len() {
+                            if extra_tags[ei].contains(sub) {
+                                hit = true
+                                break
+                            }
+                        }
+                    }
+                    if !hit {
                         all_ok = false
                         break
                     }
                 }
             } else if tb[0u64] == '$' {
-                if entry.key.meta_id == 0u32 {
-                    all_ok = false
-                    break
-                }
                 let sub: str = std.text.from_utf8_slice(tb[1u64..tb.len()]) ?? ""
-                if !sub.is_empty() {
-                    let hit: bool = false
-                    if component.ComponentInternTable.lookup_patch(comps, entry.key.meta_id) is .Some(patch) {
-                        for pi in 0u64..patch.entries.len() {
-                            if ascii_lower(patch.entries[pi].key_id).contains(sub) {
-                                hit = true
-                                break
+                if sub.is_empty() {
+                    if entry.key.meta_id == 0u32 {
+                        all_ok = false
+                        break
+                    }
+                } else {
+                    let hit: bool = (!comp_lower.is_empty() && comp_lower.contains(sub))
+                        || (!tooltip_lower.is_empty() && tooltip_lower.contains(sub))
+                    if !hit && entry.key.meta_id != 0u32 {
+                        if component.ComponentInternTable.lookup_patch(comps, entry.key.meta_id) is .Some(patch) {
+                            for pi in 0u64..patch.entries.len() {
+                                if ascii_lower(patch.entries[pi].key_id).contains(sub) {
+                                    hit = true
+                                    break
+                                }
                             }
                         }
                     }
@@ -410,7 +440,7 @@ pub fn matches_search_query(
             } else {
                 let nl: str = ItemCatalog.name_lower_of(cat, entry.key.hash)
                 let idl: str = ascii_lower(ItemCatalog.id_of(cat, entry.key.hash))
-                if !nl.contains(t) && !idl.contains(t) {
+                if !nl.contains(t) && !idl.contains(t) && (tooltip_lower.is_empty() || !tooltip_lower.contains(t)) {
                     all_ok = false
                     break
                 }
@@ -541,6 +571,28 @@ pub fn filter_and_sort_entries(
         gap = gap / 2u64
     }
     out
+}
+
+/// Sorts `out` in place using the terminal's packed `sorting` mode.
+pub fn sort_terminal_entries(mut out: Vec<TerminalEntry>, sorting: u32, cat: ItemCatalog) {
+    let st: SortType = SortType.from_u8((sorting & SORT_TYPE_MASK).to_u8())
+    let rev: bool = (sorting & SORT_REVERSE) != 0u32
+    let n: u64 = out.len()
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let tmp: TerminalEntry = out[i]
+            let j: u64 = i
+            while j >= gap && compare_terminal_entries(out[j - gap], tmp, st, rev, cat) == .Greater {
+                out[j] = out[j - gap]
+                j -= gap
+            }
+            out[j] = tmp
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
 }
 
 /// Resolves the storage endpoints backing a terminal at `term_pos`.
@@ -802,7 +854,7 @@ priv fn execute_single_craft(
     let grid: [ItemStack; 9] = ts_view.craft_grid
     let modes: u32 = ts_view.modes
     let cd: i64 = ts_view.crafting_cooldown
-    let .Some(cm) = RecipeBook.match_grid(w.recipes, grid, w.tags) else { return ItemStack.empty() }
+    let .Some(cm) = match_terminal_grid(w, term_pos.dim, grid) else { return ItemStack.empty() }
     let out: ItemStack = cm.output
     let out_ms: i64 = ItemCatalog.max_stack(w.catalog, out.key.hash)
     if to_player_inv {
@@ -840,9 +892,14 @@ priv fn execute_single_craft(
                 next_grid[i] = refilled
             }
         }
-        let rem_h: u64 = cm.remainders[i]
-        if rem_h != 0u64 {
-            let rem_st: ItemStack = ItemStack.new(rem_h, 0u32, 1i64)
+        let rem_st: ItemStack = if !ItemStack.is_empty(cm.rem_stacks[i]) {
+            cm.rem_stacks[i]
+        } else if cm.remainders[i] != 0u64 {
+            ItemStack.new(cm.remainders[i], 0u32, 1i64)
+        } else {
+            ItemStack.empty()
+        }
+        if !ItemStack.is_empty(rem_st) && ItemKey.is_valid(rem_st.key) {
             if ItemStack.is_empty(next_grid[i]) {
                 next_grid[i] = rem_st
             } else {
@@ -855,7 +912,7 @@ priv fn execute_single_craft(
     if w.terminals.remove(term_pos) is .Some(ts0) {
         let ts: TerminalState = move ts0
         ts.craft_grid = next_grid
-        ts.craft_result = match RecipeBook.match_grid(w.recipes, next_grid, w.tags) {
+        ts.craft_result = match match_terminal_grid(w, term_pos.dim, next_grid) {
             .Some(nm) => nm.output,
             .None => ItemStack.empty(),
         }
@@ -926,7 +983,7 @@ pub fn apply_craft_slot_click(
             ts.craft_grid[si] = rem
             w.terminals.insert(term_pos, move ts)
         }
-        refresh_terminal_craft_result(mut w, term_pos)
+        refresh_terminal_craft_result_live(mut w, term_pos)
         w.dirty = true
         return true
     }
@@ -941,7 +998,7 @@ pub fn apply_craft_slot_click(
             ts.craft_grid[si] = bs
             w.terminals.insert(term_pos, move ts)
         }
-        refresh_terminal_craft_result(mut w, term_pos)
+        refresh_terminal_craft_result_live(mut w, term_pos)
         w.dirty = true
         return true
     }
@@ -957,7 +1014,7 @@ pub fn apply_craft_slot_click(
     if !ItemStack.is_empty(drop) {
         TsWrite.drop_at(term_pos, drop)
     }
-    refresh_terminal_craft_result(mut w, term_pos)
+    refresh_terminal_craft_result_live(mut w, term_pos)
     w.dirty = true
     true
 }
@@ -1104,7 +1161,7 @@ pub fn apply_jei_transfer(
     if w.terminals.remove(sess.pos) is .Some(ts0) {
         let ts: TerminalState = move ts0
         ts.craft_grid = target_grid
-        ts.craft_result = match RecipeBook.match_grid(w.recipes, target_grid, w.tags) {
+        ts.craft_result = match match_terminal_grid(w, sess.pos.dim, target_grid) {
             .Some(m) => m.output,
             .None => ItemStack.empty(),
         }
@@ -1341,7 +1398,7 @@ pub fn dispatch_c2s(
         sess.tag_sample = ItemKey.empty()
         sess.carried = ItemStack.empty()
         sess.wireless = true
-        if k == .CraftingTerminal { refresh_terminal_craft_result(mut w, bp) }
+        if k == .CraftingTerminal { refresh_terminal_craft_result_live(mut w, bp) }
         return DispatchOutcome { ok: true, close_screen: false, open_screen: sid, toast: "" }
     }
 

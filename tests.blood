@@ -15,7 +15,10 @@ priv struct MemEnv {
     pub beacons: Map<Pos3, i32>
     pub redstone_in: Map<Pos3, u8>
     pub redstone_out: Map<Pos3, u8>
+    pub redstone_strong: Map<Pos3, [u8; 6]>
+    pub dust_count: u32
     pub portbus: Map<Pos3, (ItemKey, i64, i64)>
+    pub portbus_multi: Map<Pos3, Vec<(ItemKey, i64, i64)>>
     pub crate_items: Map<Pos3, Vec<ItemStack>>
     pub drops: Vec<ItemStack>
     pub state_writes: Vec<(Pos3, str)>
@@ -30,7 +33,10 @@ priv fn MemEnv.new() -> MemEnv {
         beacons: Map.new<Pos3, i32>(),
         redstone_in: Map.new<Pos3, u8>(),
         redstone_out: Map.new<Pos3, u8>(),
+        redstone_strong: Map.new<Pos3, [u8; 6]>(),
+        dust_count: 0u32,
         portbus: Map.new<Pos3, (ItemKey, i64, i64)>(),
+        portbus_multi: Map.new<Pos3, Vec<(ItemKey, i64, i64)>>(),
         crate_items: Map.new<Pos3, Vec<ItemStack>>(),
         drops: Vec.new<ItemStack>(),
         state_writes: Vec.new<(Pos3, str)>(),
@@ -147,6 +153,39 @@ priv layer MemTsRead(m: std.sync.Shared<std.sync.Mutex<MemEnv>>): TsRead {
     fn redstone_at(pos: Pos3) -> u8 {
         std.sync.Shared.with_mutex<MemEnv, u8>(m, |mut e: MemEnv| { e.redstone_in.lookup(pos) ?? 0u8 })
     }
+    fn vanilla_port_info(pos: Pos3, face: u8) -> Option<marrow.PortInfo> {
+        std.sync.Shared.with_mutex<MemEnv, Option<marrow.PortInfo>>(m, |mut e: MemEnv| {
+            let ck: Pos3 = pos3(pos.dim, pos.x >> 4i32, 0i32, pos.z >> 4i32)
+            if e.unloaded.contains(ck) { return .None }
+            let sn: str = e.blocks.lookup(pos) ?? ""
+            if sn.is_empty() { return .None }
+            let info: VanillaContainerInfo = vanilla_container_info(sn, face)
+            if !info.is_container { return .None }
+            if info.is_chest {
+                if double_chest_partner_pos(pos, sn) is .Some(partner) {
+                    let pck: Pos3 = pos3(partner.dim, partner.x >> 4i32, 0i32, partner.z >> 4i32)
+                    if !e.unloaded.contains(pck) {
+                        let psn: str = e.blocks.lookup(partner) ?? ""
+                        if is_matching_double_chest_pair(sn, psn) {
+                            let c: Pos3 = canonical_pair_pos(pos, partner)
+                            return .Some(marrow.PortInfo {
+                                slot_count: 54u16, sided: false, is_multiblock: true,
+                                canon_x: c.x, canon_y: c.y, canon_z: c.z, generation: 1u64,
+                            })
+                        }
+                    }
+                }
+                return .Some(marrow.PortInfo {
+                    slot_count: 27u16, sided: false, is_multiblock: false,
+                    canon_x: pos.x, canon_y: pos.y, canon_z: pos.z, generation: 1u64,
+                })
+            }
+            .Some(marrow.PortInfo {
+                slot_count: info.slot_count, sided: info.sided, is_multiblock: false,
+                canon_x: pos.x, canon_y: pos.y, canon_z: pos.z, generation: 1u64,
+            })
+        })
+    }
     fn vanilla_slot(pos: Pos3, _face: u8, slot: u16) -> ItemStack {
         std.sync.Shared.with_mutex<MemEnv, ItemStack>(m, |mut e: MemEnv| {
             match e.containers.get_view(pos) {
@@ -170,8 +209,40 @@ priv layer MemTsRead(m: std.sync.Shared<std.sync.Mutex<MemEnv>>): TsRead {
                     pv.generation = 1u64
                     pv
                 },
-                .None => marrow.port_view_empty(),
+                .None => {
+                    if e.portbus_multi.get_view(target) is .Some(ms) {
+                        let pv: marrow.PortView = marrow.port_view_empty()
+                        pv.present = true
+                        pv.face = FACE_NONE
+                        pv.access = marrow.PORT_ACCESS_BOTH
+                        pv.generation = 1u64
+                        if !ms.is_empty() {
+                            let (k0, a0, c0) = ms[0u64]
+                            pv.resource_hash = k0.hash
+                            pv.meta_id = k0.meta_id
+                            pv.amount = a0
+                            pv.capacity = c0
+                        }
+                        pv
+                    } else {
+                        marrow.port_view_empty()
+                    }
+                },
             }
+        })
+    }
+    fn portbus_slots(target: Pos3, _target_face: u8) -> Vec<marrow.PortSlotView> {
+        std.sync.Shared.with_mutex<MemEnv, Vec<marrow.PortSlotView>>(m, |mut e: MemEnv| {
+            let out: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+            if e.portbus_multi.get_view(target) is .Some(ms) {
+                for i in 0u64..ms.len() {
+                    let (k, amt, cap) = ms[i]
+                    out.push(marrow.PortSlotView { resource_hash: k.hash, amount: amt, capacity: cap, meta_id: k.meta_id, flags: 0u32 })
+                }
+            } else if e.portbus.lookup(target) is .Some((k, amt, cap)) {
+                out.push(marrow.PortSlotView { resource_hash: k.hash, amount: amt, capacity: cap, meta_id: k.meta_id, flags: 0u32 })
+            }
+            out
         })
     }
     fn crate_entities(pos: Pos3) -> Vec<CrateEntityItem> {
@@ -188,6 +259,8 @@ priv layer MemTsRead(m: std.sync.Shared<std.sync.Mutex<MemEnv>>): TsRead {
         })
     }
     fn vanilla_supports_meta() -> bool { true }
+    fn has_live_crafting() -> bool { false }
+    fn match_crafting(_dim: i32, _grid: [ItemStack; 9]) -> Option<CraftMatch> { .None }
 }
 
 priv layer MemTsWrite(m: std.sync.Shared<std.sync.Mutex<MemEnv>>): TsWrite {
@@ -257,6 +330,24 @@ priv layer MemTsWrite(m: std.sync.Shared<std.sync.Mutex<MemEnv>>): TsWrite {
     }
     fn portbus_extract(pos: Pos3, _face: u8, key: ItemKey, max_amount: i64, simulate: bool) -> i64 {
         std.sync.Shared.with_mutex<MemEnv, i64>(m, |mut e: MemEnv| {
+            if e.portbus_multi.remove(pos) is .Some(ms0) {
+                let ms: Vec<(ItemKey, i64, i64)> = move ms0
+                let done: i64 = 0i64
+                for i in 0u64..ms.len() {
+                    if done >= max_amount { break }
+                    let (pk, amt, cap) = ms[i]
+                    if pk == key && amt > 0i64 {
+                        let take: i64 = if max_amount - done < amt { max_amount - done } else { amt }
+                        if !simulate {
+                            let na: i64 = amt - take
+                            ms[i] = (if na == 0i64 { ItemKey.empty() } else { pk }, na, cap)
+                        }
+                        done += take
+                    }
+                }
+                e.portbus_multi.insert(pos, move ms)
+                return done
+            }
             let .Some((pk, amt, cap)) = e.portbus.lookup(pos) else { return 0i64 }
             if amt <= 0i64 || pk != key { return 0i64 }
             let take: i64 = if max_amount < amt { max_amount } else { amt }
@@ -298,8 +389,16 @@ priv layer MemTsWrite(m: std.sync.Shared<std.sync.Mutex<MemEnv>>): TsWrite {
         if ItemStack.is_empty(stack) { return }
         std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| { e.drops.push(stack) })
     }
-    fn set_redstone(pos: Pos3, power: u8) {
-        std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| { e.redstone_out.insert(pos, power) })
+    fn set_redstone_sided(pos: Pos3, weak: [u8; 6], strong: [u8; 6]) {
+        std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| {
+            let mx: u8 = 0u8
+            for i in 0u64..6u64 { if weak[i] > mx { mx = weak[i] } }
+            e.redstone_out.insert(pos, mx)
+            e.redstone_strong.insert(pos, strong)
+        })
+    }
+    fn spawn_emitter_dust(_pos: Pos3, _facing: u8) {
+        std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| { e.dust_count += 1u32 })
     }
     fn set_block_state_name(pos: Pos3, state_name: str) {
         let s: str = state_name.clone()
@@ -1163,4 +1262,135 @@ test "zero-alloc hot path budget, beacon pyramid, cross-dim link, open crate, an
         assert ItemStack.is_empty(inv.carried) && inv.slots[0u64] == ItemStack { key: quartz, count: 4i64 }
     }
     mem_close(move m)
+}
+
+test "gap_wiring_sided_redstone_cable_states_and_comparator" {
+    let (w_off, s_off) = emitter_redstone_signals(FACE_EAST, false)
+    for i in 0u64..6u64 {
+        assert w_off[i] == 0u8
+        assert s_off[i] == 0u8
+    }
+    let (w_on, s_on) = emitter_redstone_signals(FACE_EAST, true)
+    for i in 0u64..6u64 {
+        assert w_on[i] == 15u8
+        assert s_on[i] == (if i == FACE_EAST.to_u64() { 15u8 } else { 0u8 })
+    }
+
+    let cs: str = cable_block_state_name(.Cable, FACE_NORTH, (1u8 << FACE_NORTH) | (1u8 << FACE_EAST), true)
+    assert cs == "toms_storage:inventory_cable[down=false,east=true,north=true,south=false,up=false,waterlogged=true,west=false]"
+    let ccs: str = cable_block_state_name(.CableConnector, FACE_WEST, 1u8 << FACE_WEST, false)
+    assert ccs == "toms_storage:inventory_cable_connector[down=false,east=false,facing=west,north=false,south=false,up=false,west=true]"
+
+    let m = mem_new()
+    let w: TsWorld = TsWorld.new()
+    let cab_p: Pos3 = pos3(0i32, 0i32, 64i32, 0i32)
+    assert TsWorld.place_node(mut w, cab_p, .FilingCabinet, FACE_NORTH, "")
+    let c0: u8 = provide { MemTsRead(m) } { calc_comparator_level(w, cab_p) }
+    assert c0 == 0u8
+    if w.cabinets.remove(cab_p) is .Some(fc0) {
+        let fc: FilingCabinet = move fc0
+        let _ = FilingCabinet.insert(mut fc, ItemKey { hash: mc_hash("diamond_sword"), meta_id: 7u32 }, 1i64, 1i64, false)
+        w.cabinets.insert(cab_p, move fc)
+    }
+    let c1: u8 = provide { MemTsRead(m) } { calc_comparator_level(w, cab_p) }
+    assert c1 == 1u8
+    mem_close(move m)
+}
+
+test "gap_wiring_mimic_s2c_and_painted_block_component" {
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    let mid: u32 = intern_painted_block_data(mut tbl, "minecraft:oak_planks")
+    assert mid >= component.BLOOD_META_ID_MIN
+    let .Some(p) = component.ComponentInternTable.lookup_patch(tbl, mid) else { assert false; return }
+    let .Some(mp) = component.ComponentPatch.get_payload(p, COMP_MARROW_MIMIC) else { assert false; return }
+    assert (std.text.from_utf8_slice(mp) ?? "") == "minecraft:oak_planks"
+
+    let mid2: u32 = intern_painted_block_data(mut tbl, "minecraft:grass_block[snowy=false]")
+    let .Some(p2) = component.ComponentInternTable.lookup_patch(tbl, mid2) else { assert false; return }
+    let .Some(mp2) = component.ComponentPatch.get_payload(p2, COMP_MARROW_MIMIC) else { assert false; return }
+    assert (std.text.from_utf8_slice(mp2) ?? "") == "minecraft:grass_block"
+
+    let pos: Pos3 = pos3(-1i32, 12i32, 65i32, -34i32)
+    let raw: Vec<u8> = encode_s2c_mimic(pos, "minecraft:stone_bricks")
+    match decode_s2c(raw.view_of()) {
+        .Some(.Mimic { pos: dp, state_name: ds }) => {
+            assert dp == pos
+            assert ds == "minecraft:stone_bricks"
+        },
+        _ => { assert false },
+    }
+    let clr: Vec<u8> = encode_s2c_mimic_clear()
+    assert decode_s2c(clr.view_of()) is .Some(.MimicClear)
+    // Truncated packet fails closed.
+    assert decode_s2c(raw.view_of()[0u64..10u64]).is_none()
+}
+
+test "gap_wiring_tags_search_ex_and_multislot_portbus" {
+    let cat: ItemCatalog = ItemCatalog.new()
+    ItemCatalog.upsert(mut cat, "minecraft:diamond_sword", "Diamond Sword", "combat", 1i64, 1561u32)
+    ItemCatalog.upsert(mut cat, "minecraft:oak_planks", "Oak Planks", "building", 64i64, 0u32)
+    ItemCatalog.set_mod_name(mut cat, "toms_storage", "Tom's Simple Storage")
+
+    let ti: TagIndex = TagIndex.new()
+    let lines_s: str = "minecraft:planks\nminecraft:wooden_buttons\ninvalid tag!\n"
+    let lb: [u8] = lines_s
+    assert TagIndex.load_tag_ids_lines(mut ti, lb) == 2u32
+
+    let comps: component.ComponentInternTable = component.ComponentInternTable.new()
+    let sword_e: TerminalEntry = TerminalEntry { key: ItemKey { hash: mc_hash("diamond_sword"), meta_id: 42u32 }, count: 1i64, used_slots: 1u32 }
+    let empty_tags: [str; 0] = []
+    assert matches_search_query_ex("$$sharpness", sword_e, cat, ti, comps, "excalibur\nsharpness v\n", "minecraft:enchantments minecraft:custom_name", empty_tags)
+    assert matches_search_query_ex("$$enchantments", sword_e, cat, ti, comps, "", "minecraft:enchantments", empty_tags)
+    assert matches_search_query_ex("excalibur", sword_e, cat, ti, comps, "excalibur\nsharpness v\n", "", empty_tags)
+    assert !matches_search_query_ex("$$mending", sword_e, cat, ti, comps, "excalibur\nsharpness v\n", "minecraft:enchantments", empty_tags)
+
+    let plank_e: TerminalEntry = TerminalEntry { key: ItemKey { hash: mc_hash("oak_planks"), meta_id: 0u32 }, count: 64i64, used_slots: 1u32 }
+    let ptags: [str; 1] = ["minecraft:planks"]
+    assert matches_search_query_ex("#plank", plank_e, cat, ti, comps, "", "", ptags)
+    assert matches_search_query_ex("@minecraft", plank_e, cat, ti, comps, "", "", empty_tags)
+
+    let ts_e: TerminalEntry = TerminalEntry { key: ItemKey { hash: ts_hash(BLK_TRIM), meta_id: 0u32 }, count: 4i64, used_slots: 1u32 }
+    assert matches_search_query_ex("@simple", ts_e, cat, ti, comps, "", "", empty_tags)
+
+    // Multi-slot PortBus (e.g. 2x2 Storage Drawer) snapshot + extract
+    let m = mem_new()
+    let w: TsWorld = TsWorld.new()
+    let conn: Pos3 = pos3(0i32, 0i32, 64i32, 0i32)
+    let drw: Pos3 = pos3(0i32, 1i32, 64i32, 0i32)
+    assert TsWorld.place_node(mut w, conn, .Connector, FACE_NORTH, "")
+    let k1: ItemKey = ItemKey { hash: mc_hash("oak_planks"), meta_id: 0u32 }
+    let k2: ItemKey = ItemKey { hash: mc_hash("diamond"), meta_id: 0u32 }
+    std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| {
+        let vs: Vec<(ItemKey, i64, i64)> = Vec.new<(ItemKey, i64, i64)>()
+        vs.push((k1, 128i64, 2048i64))
+        vs.push((k2, 10i64, 2048i64))
+        vs.push((ItemKey.empty(), 0i64, 2048i64))
+        e.portbus_multi.insert(drw, move vs)
+    })
+    let (ents, usage) = provide { MemTsRead(m) } {
+        let eps: Vec<MergedEndpoint> = build_connector_network(w, conn)
+        snapshot_endpoints(w, eps.view_of())
+    }
+    assert usage.all_slots == 3i32
+    assert usage.free_slots == 1i32
+    assert ents.len() == 2u64
+    let pulled: ItemStack = provide { MemTsRead(m), MemTsWrite(m) } {
+        let eps: Vec<MergedEndpoint> = build_connector_network(w, conn)
+        pull_from_endpoints(mut w, eps.view_of(), k2, 4i64, false)
+    }
+    assert pulled.count == 4i64
+    assert pulled.key == k2
+    mem_close(move m)
+}
+
+test "gap_wiring_wire_box_beam_no_depth" {
+    let segs: Vec<marrow.BeamSegment> = Vec.new<marrow.BeamSegment>()
+    let cam: marrow.CameraPose = marrow.CameraPose {
+        x: 0.0f64, y: 0.0f64, z: 0.0f64, yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32, dim: 0i32, pad: 0u64,
+    }
+    push_wire_box(mut segs, cam, 1.0f64, 2.0f64, 3.0f64, 2.0f64, 3.0f64, 4.0f64, 0xFF0000FFu32, 2.0f32, true)
+    assert segs.len() == 12u64
+    assert (segs[0u64].uv_flags[0u64] & marrow.BEAM_NO_DEPTH) != 0u16
+    assert (segs[0u64].uv_flags[0u64] & marrow.BEAM_PIXEL_WIDTH) != 0u16
+    assert segs[0u64].width == 2.0f32
 }

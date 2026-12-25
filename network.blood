@@ -22,20 +22,29 @@ pub service TsRead {
     /// Returns the canonical blockstate string at `pos` (for example `"minecraft:chest[facing=north,type=left]"`),
     /// or `""` when air/unknown/unloaded.
     fn block_state_name(pos: Pos3) -> str
-    /// Returns `true` when `pos` has unobstructed sky access (used by `calc_beacon_level` until GAP-08).
+    /// Returns `true` when `pos` has unobstructed sky access (used only by offline `MemTsRead` beacon tests).
     fn sees_sky(pos: Pos3) -> bool
-    /// Returns the active beacon level (`0..=4`) if the backend exposes it directly, or `-1` to compute from blocks.
+    /// Returns the active `BeaconBlockEntity` level (`0..=4`), or `-1` when not a loaded beacon / offline.
     fn beacon_level_override(pos: Pos3) -> i32
     /// Returns the redstone signal (`0..=15`) at `pos`.
     fn redstone_at(pos: Pos3) -> u8
+    /// Queries authoritative vanilla container metadata (`WorldRead.port_info` on live `mc264`).
+    /// Returns `.None` when unloaded, not a vanilla container, or an unopened loot container.
+    fn vanilla_port_info(pos: Pos3, face: u8) -> Option<marrow.PortInfo>
     /// Reads slot `slot` of a vanilla container at `(pos, face)`.
     fn vanilla_slot(pos: Pos3, face: u8, slot: u16) -> ItemStack
     /// Queries a cross-mod `PortBus` item endpoint at `target` entered from `target_face`.
     fn portbus_at(target: Pos3, target_face: u8) -> marrow.PortView
+    /// Queries all visible slots (up to 512) of a cross-mod `PortBus` item endpoint at `(target, target_face)`.
+    fn portbus_slots(target: Pos3, target_face: u8) -> Vec<marrow.PortSlotView>
     /// Lists live `ItemEntity` stacks inside the 1x1x1 block box at `pos`.
     fn crate_entities(pos: Pos3) -> Vec<CrateEntityItem>
-    /// Returns `true` when the backend supports `meta_id != 0` in vanilla containers (false on f2ab81b0; GAP-01).
+    /// Returns `true` when the backend supports `meta_id != 0` in vanilla containers.
     fn vanilla_supports_meta() -> bool
+    /// Returns `true` when `match_crafting` delegates to live server-side `marrow.match_crafting_3x3`.
+    fn has_live_crafting() -> bool
+    /// Matches a 3x3 crafting grid via the live server recipe manager (special recipes + exact remainders).
+    fn match_crafting(dim: i32, grid: [ItemStack; 9]) -> Option<CraftMatch>
 }
 
 /// Mutating world/container abstraction shared by live `mc264` (`LiveTsWrite`)
@@ -55,8 +64,10 @@ pub service TsWrite {
     fn crate_extract(pos: Pos3, key: ItemKey, max_amount: i64, simulate: bool) -> i64
     /// Drops `stack` as an in-world `ItemEntity` at `pos`.
     fn drop_at(pos: Pos3, stack: ItemStack)
-    /// Sets emitted redstone power (`0..=15`) for a Marrow block at `pos`.
-    fn set_redstone(pos: Pos3, power: u8)
+    /// Sets per-outward-face (`0..=5`) weak and strong redstone output (`0..=15`) for a Marrow block at `pos`.
+    fn set_redstone_sided(pos: Pos3, weak: [u8; 6], strong: [u8; 6])
+    /// Emits a redstone dust particle at the powered torch tip of a `LevelEmitter`.
+    fn spawn_emitter_dust(pos: Pos3, facing: u8)
     /// Updates a block's world `BlockState` by canonical name (no-op if unresolved).
     fn set_block_state_name(pos: Pos3, state_name: str)
 }
@@ -638,7 +649,7 @@ pub fn TsWorld.remove_block_filter(mut w: TsWorld, pos: Pos3) -> ItemStack {
 /// Computes the beacon level (`0..=4`) at `pos` (assuming `pos` is `minecraft:beacon`),
 /// or `-1` if `pos` is not a beacon.
 ///
-/// Note (GAP-08): uses `TsRead.beacon_level_override` when provided; otherwise checks
+/// Uses `TsRead.beacon_level_override` (`WorldRead.beacon_level` on live `mc264`); otherwise checks
 /// `sees_sky(pos.up)` and 1..4 pyramid layers of `#minecraft:beacon_base_blocks`.
 pub fn calc_beacon_level(w: TsWorld, pos: Pos3) -> i32 needs { TsRead } {
     if !TsRead.is_loaded(pos) { return -1i32 }
@@ -770,41 +781,34 @@ pub fn resolve_leaf_endpoint(w: TsWorld, start_pos: Pos3, start_face: u8) -> Opt
             // Connectors, interfaces, terminals, cables, trims, hoppers, emitters are not leaf containers.
             return .None
         }
-        // Check external cross-mod PortBus endpoint first.
+        // Check external cross-mod PortBus endpoint first (single- or multi-slot).
         let pv: marrow.PortView = TsRead.portbus_at(cur, face)
         if pv.present {
+            let pslots: Vec<marrow.PortSlotView> = TsRead.portbus_slots(cur, pv.face)
+            let sc: u16 = if pslots.is_empty() { 1u16 } else if pslots.len() > 65535u64 { 65535u16 } else { pslots.len().to_u16() }
             return .Some(MergedEndpoint {
                 kind: .PortBus,
                 pos: cur,
                 face: pv.face,
-                slot_count: 1u16,
-                is_shulker: false,
-                rule: FilterRule.none(),
-            })
-        }
-        // Check vanilla container.
-        let sn: str = TsRead.block_state_name(cur)
-        if sn.is_empty() { return .None }
-        let info: VanillaContainerInfo = vanilla_container_info(sn, face)
-        if !info.is_container { return .None }
-        if info.is_chest {
-            let (canon, _partner, sc) = canonicalize_vanilla_chest(cur, sn)
-            return .Some(MergedEndpoint {
-                kind: .Vanilla,
-                pos: canon,
-                face: FACE_NONE,
                 slot_count: sc,
                 is_shulker: false,
                 rule: FilterRule.none(),
             })
         }
-        let eff_face: u8 = if info.sided { if face < 6u8 { face } else { FACE_DOWN } } else { FACE_NONE }
+        // Check vanilla container via authoritative port_info (handles double-chest canonical pos,
+        // WorldlyContainer sidedness, and skips unopened loot containers without unpacking them).
+        let qface: u8 = if face < 6u8 { face } else { FACE_NONE }
+        let .Some(pi) = TsRead.vanilla_port_info(cur, qface) else { return .None }
+        let sn: str = TsRead.block_state_name(cur)
+        let is_shulker: bool = is_shulker_box_id(parse_block_state_id(sn))
+        let canon: Pos3 = if pi.is_multiblock { pos3(cur.dim, pi.canon_x, pi.canon_y, pi.canon_z) } else { cur }
+        let eff_face: u8 = if pi.sided { if face < 6u8 { face } else { FACE_DOWN } } else { FACE_NONE }
         return .Some(MergedEndpoint {
             kind: .Vanilla,
-            pos: cur,
+            pos: canon,
             face: eff_face,
-            slot_count: info.slot_count,
-            is_shulker: info.is_shulker,
+            slot_count: pi.slot_count,
+            is_shulker: is_shulker,
             rule: FilterRule.none(),
         })
     }
@@ -1328,9 +1332,13 @@ pub fn endpoint_present_keys(w: TsWorld, ep: MergedEndpoint) -> Vec<ItemKey> nee
             }
         },
         .PortBus => {
-            let pv: marrow.PortView = TsRead.portbus_at(ep.pos, ep.face)
-            if pv.present && pv.amount > 0i64 && pv.resource_hash != 0u64 && pv.meta_id != META_ID_INVALID {
-                out.push(ItemKey { hash: pv.resource_hash, meta_id: pv.meta_id })
+            let slots: Vec<marrow.PortSlotView> = TsRead.portbus_slots(ep.pos, ep.face)
+            for i in 0u64..slots.len() {
+                let sv: marrow.PortSlotView = slots[i]
+                if sv.amount > 0i64 && sv.resource_hash != 0u64 && sv.meta_id != META_ID_INVALID {
+                    let k: ItemKey = ItemKey { hash: sv.resource_hash, meta_id: sv.meta_id }
+                    if !out.contains(k) { out.push(k) }
+                }
             }
         },
     }
@@ -1412,16 +1420,33 @@ pub fn snapshot_endpoints(w: TsWorld, eps: [MergedEndpoint]) -> (Vec<TerminalEnt
                 }
             },
             .PortBus => {
-                let pv: marrow.PortView = TsRead.portbus_at(ep.pos, ep.face)
-                if pv.present {
-                    all_slots += 1i32
-                    if pv.amount <= 0i64 || pv.resource_hash == 0u64 {
-                        free_slots += 1i32
-                    } else if pv.meta_id != META_ID_INVALID {
-                        let k: ItemKey = ItemKey { hash: pv.resource_hash, meta_id: pv.meta_id }
-                        if FilterRule.allows(ep.rule, k, poly_v, w.components, w.tags) {
-                            let avail: i64 = if ep.rule.keep_last { pv.amount - 1i64 } else { pv.amount }
-                            add_term_entry(mut entries, mut idx_map, k, avail)
+                let slots: Vec<marrow.PortSlotView> = TsRead.portbus_slots(ep.pos, ep.face)
+                if slots.is_empty() {
+                    let pv: marrow.PortView = TsRead.portbus_at(ep.pos, ep.face)
+                    if pv.present {
+                        all_slots += 1i32
+                        if pv.amount <= 0i64 || pv.resource_hash == 0u64 {
+                            free_slots += 1i32
+                        } else if pv.meta_id != META_ID_INVALID {
+                            let k: ItemKey = ItemKey { hash: pv.resource_hash, meta_id: pv.meta_id }
+                            if FilterRule.allows(ep.rule, k, poly_v, w.components, w.tags) {
+                                let avail: i64 = if ep.rule.keep_last { pv.amount - 1i64 } else { pv.amount }
+                                add_term_entry(mut entries, mut idx_map, k, avail)
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0u64..slots.len() {
+                        let sv: marrow.PortSlotView = slots[i]
+                        all_slots += 1i32
+                        if sv.amount <= 0i64 || sv.resource_hash == 0u64 {
+                            free_slots += 1i32
+                        } else if sv.meta_id != META_ID_INVALID {
+                            let k: ItemKey = ItemKey { hash: sv.resource_hash, meta_id: sv.meta_id }
+                            if FilterRule.allows(ep.rule, k, poly_v, w.components, w.tags) {
+                                let avail: i64 = if ep.rule.keep_last { sv.amount - 1i64 } else { sv.amount }
+                                add_term_entry(mut entries, mut idx_map, k, avail)
+                            }
                         }
                     }
                 }
@@ -1469,11 +1494,9 @@ pub fn push_to_endpoints(mut w: TsWorld, eps: [MergedEndpoint], stack: ItemStack
                 else if key.meta_id != 0u32 && !TsRead.vanilla_supports_meta() { 0i64 }
                 else {
                     // Verify container still exists at ep.pos before inserting (chest-broken guard).
-                    let sn: str = TsRead.block_state_name(ep.pos)
-                    let info: VanillaContainerInfo = vanilla_container_info(sn, ep.face)
-                    if !info.is_container { 0i64 }
-                    else {
-                        TsWrite.vanilla_insert(ep.pos, ep.face, ep.slot_count, ep.is_shulker, key, rem, ms, item_is_shulker, simulate)
+                    match TsRead.vanilla_port_info(ep.pos, ep.face) {
+                        .Some(pi) => TsWrite.vanilla_insert(ep.pos, ep.face, pi.slot_count, ep.is_shulker, key, rem, ms, item_is_shulker, simulate),
+                        .None => 0i64,
                     }
                 }
             },
@@ -1526,11 +1549,9 @@ pub fn pull_from_endpoints(mut w: TsWorld, eps: [MergedEndpoint], key: ItemKey, 
                 if !TsRead.is_loaded(ep.pos) { 0i64 }
                 else if key.meta_id != 0u32 && !TsRead.vanilla_supports_meta() { 0i64 }
                 else {
-                    let sn: str = TsRead.block_state_name(ep.pos)
-                    let info: VanillaContainerInfo = vanilla_container_info(sn, ep.face)
-                    if !info.is_container { 0i64 }
-                    else {
-                        TsWrite.vanilla_extract(ep.pos, ep.face, ep.slot_count, key, need, ep.rule.keep_last, simulate)
+                    match TsRead.vanilla_port_info(ep.pos, ep.face) {
+                        .Some(pi) => TsWrite.vanilla_extract(ep.pos, ep.face, pi.slot_count, key, need, ep.rule.keep_last, simulate),
+                        .None => 0i64,
                     }
                 }
             },
@@ -1550,13 +1571,26 @@ pub fn pull_from_endpoints(mut w: TsWorld, eps: [MergedEndpoint], key: ItemKey, 
                 }
             },
             .PortBus => {
-                let pv: marrow.PortView = TsRead.portbus_at(ep.pos, ep.face)
-                if !pv.present || pv.resource_hash != key.hash || pv.meta_id != key.meta_id { 0i64 }
-                else {
-                    let avail: i64 = if ep.rule.keep_last { pv.amount - 1i64 } else { pv.amount }
-                    let ask: i64 = if need < avail { need } else { avail }
-                    if ask <= 0i64 { 0i64 } else { TsWrite.portbus_extract(ep.pos, ep.face, key, ask, simulate) }
+                let slots: Vec<marrow.PortSlotView> = TsRead.portbus_slots(ep.pos, ep.face)
+                let avail: i64 = 0i64
+                if slots.is_empty() {
+                    let pv: marrow.PortView = TsRead.portbus_at(ep.pos, ep.face)
+                    if pv.present && pv.resource_hash == key.hash && pv.meta_id == key.meta_id {
+                        avail = if ep.rule.keep_last { pv.amount - 1i64 } else { pv.amount }
+                    }
+                } else {
+                    for si in 0u64..slots.len() {
+                        let sv: marrow.PortSlotView = slots[si]
+                        if sv.resource_hash == key.hash && sv.meta_id == key.meta_id && sv.amount > 0i64 {
+                            let sa: i64 = if ep.rule.keep_last { sv.amount - 1i64 } else { sv.amount }
+                            if sa > 0i64 {
+                                avail = if std.i64.MAX - avail < sa { std.i64.MAX } else { avail + sa }
+                            }
+                        }
+                    }
                 }
+                let ask: i64 = if need < avail { need } else { avail }
+                if ask <= 0i64 { 0i64 } else { TsWrite.portbus_extract(ep.pos, ep.face, key, ask, simulate) }
             },
         }
         if took > 0i64 {
@@ -1597,7 +1631,7 @@ pub fn step_basic_hopper(mut w: TsWorld, pos: Pos3) -> bool needs { TsRead, TsWr
     if enabled != w.nodes[idx].hopper.enabled {
         w.nodes[idx].hopper.enabled = enabled
         let act_s: str = if enabled { "true" } else { "false" }
-        TsWrite.set_block_state_name(pos, "toms_storage:basic_inventory_hopper[active=${act_s},facing=${face_name(facing)}]")
+        TsWrite.set_block_state_name(pos, "toms_storage:basic_inventory_hopper[enabled=${act_s},facing=${face_name(facing)}]")
     }
     let base_cd: i32 = if w.config.basic_hopper_cooldown < 1i32 { 1i32 } else { w.config.basic_hopper_cooldown }
     if w.nodes[idx].hopper.cooldown > 0i32 {
@@ -1691,13 +1725,119 @@ pub fn step_level_emitter(mut w: TsWorld, pos: Pos3) -> bool needs { TsRead, TsW
         w.dirty = true
         let ps: str = if next_powered { "true" } else { "false" }
         TsWrite.set_block_state_name(pos, "toms_storage:level_emitter[facing=${face_name(facing)},powered=${ps}]")
-        TsWrite.set_redstone(pos, if next_powered { 15u8 } else { 0u8 })
+        let (weak, strong) = emitter_redstone_signals(facing, next_powered)
+        TsWrite.set_redstone_sided(pos, weak, strong)
+        if next_powered {
+            TsWrite.spawn_emitter_dust(pos, facing)
+        }
         return true
+    }
+    if next_powered {
+        TsWrite.spawn_emitter_dust(pos, facing)
     }
     false
 }
 
-/// Recomputes a Crafting Terminal's cached `craft_result`.
+/// Returns `(weak, strong)` per-outward-face redstone arrays for `LevelEmitter`
+/// (weak 15 on all 6 faces, strong 15 only on outward `facing`, matching upstream `LevelEmitterBlock`).
+@budget(max_heap_allocs: 0)
+pub fn emitter_redstone_signals(facing: u8, powered: bool) -> ([u8; 6], [u8; 6]) {
+    if !powered {
+        return ([0u8; 6], [0u8; 6])
+    }
+    let weak: [u8; 6] = [15u8; 6]
+    let strong: [u8; 6] = [0u8; 6]
+    if facing < 6u8 {
+        strong[facing.to_u64()] = 15u8
+    }
+    (weak, strong)
+}
+
+/// Formats the canonical MBSP blockstate string for a 6-way cable or cable connector.
+pub fn cable_block_state_name(kind: BlockKind, facing: u8, conn_mask: u8, waterlogged: bool) -> str {
+    let d: str = if (conn_mask & (1u8 << FACE_DOWN)) != 0u8 { "true" } else { "false" }
+    let u: str = if (conn_mask & (1u8 << FACE_UP)) != 0u8 { "true" } else { "false" }
+    let n: str = if (conn_mask & (1u8 << FACE_NORTH)) != 0u8 { "true" } else { "false" }
+    let s: str = if (conn_mask & (1u8 << FACE_SOUTH)) != 0u8 { "true" } else { "false" }
+    let w: str = if (conn_mask & (1u8 << FACE_WEST)) != 0u8 { "true" } else { "false" }
+    let e: str = if (conn_mask & (1u8 << FACE_EAST)) != 0u8 { "true" } else { "false" }
+    if kind == .Cable {
+        let wl: str = if waterlogged { "true" } else { "false" }
+        "toms_storage:inventory_cable[down=${d},east=${e},north=${n},south=${s},up=${u},waterlogged=${wl},west=${w}]"
+    } else if kind == .CableFramed {
+        "toms_storage:inventory_cable_framed[down=${d},east=${e},north=${n},south=${s},up=${u},west=${w}]"
+    } else if kind == .CableConnector {
+        "toms_storage:inventory_cable_connector[down=${d},east=${e},facing=${face_name(facing)},north=${n},south=${s},up=${u},west=${w}]"
+    } else if kind == .CableConnectorFramed {
+        "toms_storage:inventory_cable_connector_framed[down=${d},east=${e},facing=${face_name(facing)},north=${n},south=${s},up=${u},west=${w}]"
+    } else {
+        ""
+    }
+}
+
+/// Computes a vanilla-style comparator output level (`0..=15`) for a container-bearing `toms_storage` block.
+pub fn calc_comparator_level(w: TsWorld, pos: Pos3) -> u8 needs { TsRead } {
+    let .Some(k) = TsWorld.kind_at(w, pos) else { return 0u8 }
+    if k == .FilingCabinet {
+        let .Some(fc) = w.cabinets.get_view(pos) else { return 0u8 }
+        let total: u64 = fc.slots.len()
+        if total == 0u64 { return 0u8 }
+        let used: u64 = total - FilingCabinet.free_slots(fc).to_u64()
+        if used == 0u64 { return 0u8 }
+        let lvl: u64 = (used * 14u64) / total + 1u64
+        return if lvl > 15u64 { 15u8 } else { lvl.to_u8() }
+    }
+    if k != .Connector && k != .Interface && k != .Proxy { return 0u8 }
+    let (eps, _is_net, ok) = resolve_network_inventory(w, pos, pos, FACE_NONE)
+    if !ok || eps.is_empty() { return 0u8 }
+    let (ents, usage) = snapshot_endpoints(w, eps.view_of())
+    if usage.all_slots <= 0i32 || ents.is_empty() { return 0u8 }
+    let fill_sum: f64 = 0.0f64
+    let any_item: bool = false
+    for i in 0u64..ents.len() {
+        if ents[i].count <= 0i64 { continue }
+        any_item = true
+        let ms: i64 = ItemCatalog.max_stack(w.catalog, ents[i].key.hash)
+        let denom: f64 = if ms < 1i64 { 1.0f64 } else { ms.to_f64() }
+        fill_sum += ents[i].count.to_f64() / denom
+    }
+    if !any_item { return 0u8 }
+    let ratio: f64 = fill_sum / usage.all_slots.to_f64()
+    let clamped: f64 = if ratio > 1.0f64 { 1.0f64 } else if ratio < 0.0f64 { 0.0f64 } else { ratio }
+    let lvl: i32 = std.f64.floor(clamped * 14.0f64).to_i32() + 1i32
+    if lvl > 15i32 { 15u8 } else if lvl < 1i32 { 1u8 } else { lvl.to_u8() }
+}
+
+/// Matches a 3x3 crafting grid using the live server recipe manager when available
+/// (supporting special recipes and exact `meta_id` remainders), otherwise offline `RecipeBook`.
+pub fn match_terminal_grid(w: TsWorld, dim: i32, grid: [ItemStack; 9]) -> Option<CraftMatch> needs { TsRead } {
+    if TsRead.has_live_crafting() {
+        let any: bool = false
+        for i in 0u64..9u64 {
+            if !ItemStack.is_empty(grid[i]) {
+                if grid[i].key.meta_id == META_ID_INVALID { return .None }
+                any = true
+            }
+        }
+        if !any { return .None }
+        return TsRead.match_crafting(dim, grid)
+    }
+    RecipeBook.match_grid(w.recipes, grid, w.tags)
+}
+
+/// Recomputes a Crafting Terminal's cached `craft_result` via `match_terminal_grid`.
+pub fn refresh_terminal_craft_result_live(mut w: TsWorld, pos: Pos3) needs { TsRead } {
+    if w.terminals.remove(pos) is .Some(ts0) {
+        let ts: TerminalState = move ts0
+        ts.craft_result = match match_terminal_grid(w, pos.dim, ts.craft_grid) {
+            .Some(m) => m.output,
+            .None => ItemStack.empty(),
+        }
+        w.terminals.insert(pos, move ts)
+    }
+}
+
+/// Recomputes a Crafting Terminal's cached `craft_result` using the offline `RecipeBook`.
 pub fn refresh_terminal_craft_result(mut w: TsWorld, pos: Pos3) {
     if w.terminals.remove(pos) is .Some(ts0) {
         let ts: TerminalState = move ts0

@@ -489,7 +489,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock -3 64 0 toms_storage:basic_inventory_hopper[facing=east,active=true]"
+        "text": "/setblock -3 64 0 toms_storage:basic_inventory_hopper[facing=east,enabled=true]"
       }
     },
     {
@@ -866,7 +866,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 0 64 1 toms_storage:storage_terminal[facing=north,waterlogged=false]"
+        "text": "/setblock 0 64 1 toms_storage:storage_terminal[facing=north,pos=center,waterlogged=false]"
       }
     },
     {
@@ -874,7 +874,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock -1 64 1 toms_storage:crafting_terminal[facing=north,waterlogged=false]"
+        "text": "/setblock -1 64 1 toms_storage:crafting_terminal[facing=north,pos=center,waterlogged=false]"
       }
     },
     {
@@ -882,7 +882,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/setblock 0 64 -1 toms_storage:crafting_terminal[facing=south,waterlogged=false]"
+        "text": "/setblock 0 64 -1 toms_storage:crafting_terminal[facing=south,pos=center,waterlogged=false]"
       }
     },
     {

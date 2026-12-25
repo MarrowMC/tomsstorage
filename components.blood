@@ -2,7 +2,7 @@ namespace tomsstorage
 
 // Canonical MCP1 data-component codecs for all 5 upstream `DataComponentType`s,
 // stored in the Blood-owned `meta_id` range (`0x8000_0000..=0xFFFF_FFFE`) and
-// wrapped via `component.wrap_host_custom_data_mcp1` when pushed to `mc264`.
+// pushed as canonical `MCP1` to `mc264` (stored under `minecraft:custom_data["marrow:mcp1"]`).
 
 /// Component key: painted `BlockState` string (`toms_storage:paint_state`).
 pub const COMP_PAINT_STATE: str = "toms_storage:paint_state"
@@ -14,8 +14,10 @@ pub const COMP_SIMPLE_FILTER: str = "toms_storage:simple_item_filter"
 pub const COMP_TAG_FILTER: str = "toms_storage:tag_filter"
 /// Component key: Inventory Configurator state (`toms_storage:configurator`).
 pub const COMP_CONFIGURATOR: str = "toms_storage:configurator"
-/// Component key: Paint Kit damage counter tracked alongside `paint_state` (0..=100).
+/// Component key: legacy Paint Kit damage counter (native `minecraft:damage` is authoritative).
 pub const COMP_PAINT_DAMAGE: str = "toms_storage:paint_damage"
+/// Component key: Marrow `marrow:retextured` full-block mimic item model override (`"ns:block"`).
+pub const COMP_MARROW_MIMIC: str = "marrow:mimic"
 
 priv const MAX_PAINT_STATE_BYTES: u64 = 256u64
 
@@ -361,7 +363,25 @@ pub fn lookup_configurator(tbl: component.ComponentInternTable, meta_id: u32) ->
     decode_configurator(raw) ?? ConfiguratorData.empty()
 }
 
-/// Pushes a Blood-range `meta_id` to the host `ComponentInternBridge` wrapped in `minecraft:custom_data`.
+/// Interns a painted block-item patch (`toms_storage:paint_state` + `marrow:mimic` for `marrow:retextured` item rendering).
+pub fn intern_painted_block_data(mut tbl: component.ComponentInternTable, state_name: str) -> u32 {
+    if state_name.is_empty() { return 0u32 }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let s: str = truncate_utf8(state_name, MAX_PAINT_STATE_BYTES)
+    let sb: [u8] = s
+    component.ComponentPatch.set_key(mut p, COMP_PAINT_STATE, sb)
+    let bid: str = parse_block_state_id(s)
+    let bb: [u8] = bid
+    if bb.len() > 0u64 && bb.len() <= 128u64 {
+        component.ComponentPatch.set_key(mut p, COMP_MARROW_MIMIC, bb)
+    }
+    component.ComponentInternTable.intern_patch(mut tbl, p) ?? 0u32
+}
+
+/// Pushes a Blood-range `meta_id` to the host `ComponentInternBridge` as canonical `MCP1`.
+/// `Mc264StackSerializer` preserves sibling `minecraft:*` components and carries non-`minecraft:*`
+/// entries (including `toms_storage:*` and `marrow:mimic`) inside `minecraft:custom_data["marrow:mcp1"]`,
+/// unpacking them back to exact original `MCP1` bytes on round-trip.
 pub fn push_meta_to_host(tbl: component.ComponentInternTable, meta_id: u32) -> bool needs { marrow.WorldWrite } {
     if meta_id == 0u32 { return true }
     if meta_id == META_ID_INVALID { return false }
@@ -369,11 +389,113 @@ pub fn push_meta_to_host(tbl: component.ComponentInternTable, meta_id: u32) -> b
     let .Some(raw) = component.ComponentInternTable.lookup_by_id(tbl, meta_id) else {
         return true
     }
-    let .Some(wrapped) = component.wrap_host_custom_data_mcp1(raw) else {
+    if raw.len() == 0u64 || raw.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
         return false
     }
-    if wrapped.len() == 0u64 || wrapped.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+    if !component.is_valid_canonical_patch(raw) {
         return false
     }
-    marrow.WorldWrite.component_intern(meta_id, wrapped.view_of())
+    marrow.WorldWrite.component_intern(meta_id, raw)
+}
+
+/// Reads a canonical `ComponentPatch` for `meta_id`, checking the local Blood-range table first
+/// and falling back to `WorldRead.component_export` + `unwrap_host_custom_data_mcp1` for JVM-range
+/// `meta_id`s (for example after `WorldWrite.damage_player_item` updates `minecraft:damage`).
+pub fn lookup_patch_live(tbl: component.ComponentInternTable, meta_id: u32) -> Option<component.ComponentPatch> needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID { return .None }
+    if component.ComponentInternTable.lookup_patch(tbl, meta_id) is .Some(p) {
+        return .Some(move p)
+    }
+    let probe: [u8; 1] = [0u8; 1]
+    let total: i64 = marrow.WorldRead.component_export(meta_id, mut probe[0u64..0u64])
+    if total <= 0i64 || total.to_u64() > 65535u64 { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.WorldRead.component_export(meta_id, mut buf.view_of_mut())
+    if got != total { return .None }
+    if component.unwrap_host_custom_data_mcp1(buf.view_of()) is .Some(unwrapped) {
+        return component.decode_patch(unwrapped.view_of())
+    }
+    component.decode_patch(buf.view_of())
+}
+
+/// Reads `PaintData` using `lookup_patch_live` (survives `damage_player_item` re-interning).
+pub fn lookup_paint_data_live(tbl: component.ComponentInternTable, meta_id: u32) -> PaintData needs { marrow.WorldRead } {
+    let .Some(p) = lookup_patch_live(tbl, meta_id) else {
+        return PaintData { state_name: "", damage: 0u32 }
+    }
+    let name: str = match component.ComponentPatch.get_payload(p, COMP_PAINT_STATE) {
+        .Some(raw) => if raw.len() <= MAX_PAINT_STATE_BYTES { std.text.from_utf8_slice(raw) ?? "" } else { "" },
+        .None => "",
+    }
+    let dmg: u32 = match component.ComponentPatch.get_payload(p, COMP_PAINT_DAMAGE) {
+        .Some(raw) => if raw.len() == 4u64 { wire.get_u32_le(raw, 0u64) } else { 0u32 },
+        .None => 0u32,
+    }
+    PaintData { state_name: move name, damage: dmg }
+}
+
+/// Exports a JVM-range `meta_id` into `tbl` (Blood-range) so it can be persisted in `TSAV` v1
+/// and never lost to JVM mirror LRU eviction. Returns the Blood-range `meta_id` (or original if already
+/// Blood-range / empty / unavailable).
+pub fn pin_meta_into_table(mut tbl: component.ComponentInternTable, meta_id: u32) -> u32 needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_ID_INVALID || meta_id >= component.BLOOD_META_ID_MIN {
+        return meta_id
+    }
+    let probe: [u8; 1] = [0u8; 1]
+    let total: i64 = marrow.WorldRead.component_export(meta_id, mut probe[0u64..0u64])
+    if total <= 0i64 || total.to_u64() > 65535u64 { return meta_id }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.WorldRead.component_export(meta_id, mut buf.view_of_mut())
+    if got != total { return meta_id }
+    if component.unwrap_host_custom_data_mcp1(buf.view_of()) is .Some(unwrapped) {
+        return component.ComponentInternTable.intern_canonical(mut tbl, unwrapped.view_of()) ?? meta_id
+    }
+    component.ComponentInternTable.intern_canonical(mut tbl, buf.view_of()) ?? meta_id
+}
+
+/// Interns an updated `paint_state` while preserving any existing vanilla components
+/// (such as `minecraft:damage`, enchantments, or custom name) on `prev_meta_id`.
+pub fn intern_paint_state_preserving(
+    mut tbl: component.ComponentInternTable,
+    prev_meta_id: u32,
+    state_name: str,
+) -> u32 needs { marrow.WorldRead } {
+    let p: component.ComponentPatch = lookup_patch_live(tbl, prev_meta_id) ?? component.ComponentPatch.new()
+    if state_name.is_empty() {
+        let _ = component.ComponentPatch.clear_key(mut p, COMP_PAINT_STATE)
+    } else {
+        let s: str = truncate_utf8(state_name, MAX_PAINT_STATE_BYTES)
+        let sb: [u8] = s
+        component.ComponentPatch.set_key(mut p, COMP_PAINT_STATE, sb)
+    }
+    if component.ComponentPatch.is_empty(p) { return 0u32 }
+    component.ComponentInternTable.intern_patch(mut tbl, p) ?? 0u32
+}
+
+/// Reads `toms_storage:bound_pos` via `lookup_patch_live` (handles renamed/JVM-range `meta_id`s).
+pub fn lookup_bound_pos_live(tbl: component.ComponentInternTable, meta_id: u32) -> Option<Pos3> needs { marrow.WorldRead } {
+    let .Some(p) = lookup_patch_live(tbl, meta_id) else { return .None }
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_BOUND_POS) else { return .None }
+    decode_bound_pos(raw)
+}
+
+/// Reads `toms_storage:simple_item_filter` via `lookup_patch_live`.
+pub fn lookup_simple_filter_live(tbl: component.ComponentInternTable, meta_id: u32) -> SimpleFilterData needs { marrow.WorldRead } {
+    let .Some(p) = lookup_patch_live(tbl, meta_id) else { return SimpleFilterData.empty() }
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_SIMPLE_FILTER) else { return SimpleFilterData.empty() }
+    decode_simple_filter(raw) ?? SimpleFilterData.empty()
+}
+
+/// Reads `toms_storage:tag_filter` via `lookup_patch_live`.
+pub fn lookup_tag_filter_live(tbl: component.ComponentInternTable, meta_id: u32) -> TagFilterData needs { marrow.WorldRead } {
+    let .Some(p) = lookup_patch_live(tbl, meta_id) else { return TagFilterData.empty() }
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_TAG_FILTER) else { return TagFilterData.empty() }
+    decode_tag_filter(raw) ?? TagFilterData.empty()
+}
+
+/// Reads `toms_storage:configurator` via `lookup_patch_live`.
+pub fn lookup_configurator_live(tbl: component.ComponentInternTable, meta_id: u32) -> ConfiguratorData needs { marrow.WorldRead } {
+    let .Some(p) = lookup_patch_live(tbl, meta_id) else { return ConfiguratorData.empty() }
+    let .Some(raw) = component.ComponentPatch.get_payload(p, COMP_CONFIGURATOR) else { return ConfiguratorData.empty() }
+    decode_configurator(raw) ?? ConfiguratorData.empty()
 }
