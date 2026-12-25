@@ -9,8 +9,11 @@ pub const SAVE_MAGIC: u32 = 0x56415354u32
 pub const SAVE_VERSION: u32 = 1u32
 /// Header size: `magic:u32, version:u32, total_len:u32, flags:u32, checksum:u64`.
 pub const SAVE_HEADER_BYTES: u64 = 24u64
+/// Header flag bit 0: trailing retryable `pending_returns` section is present.
+pub const SAVE_FLAG_PENDING_RETURNS: u32 = 1u32
 /// Maximum accepted save blob size (`16 MiB`).
 pub const SAVE_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_SAVED_PENDING_RETURNS: u64 = 65_536u64
 priv const SAVE_HASH_SEED: u64 = 0x5453_4156_3030_3031u64
 
 /// Errors returned by `decode_world_save`.
@@ -275,13 +278,36 @@ pub fn encode_world_save(w: TsWorld) -> Vec<u8> {
         put_str(mut b, w.remote.channels[i].display_name, MAX_CHANNEL_NAME_BYTES)
     }
 
+    // 5. Optional retryable pending returns (stored as world drops because entity IDs do not survive reload).
+    let pr_count: u64 = 0u64
+    for i in 0u64..w.pending_returns.len() {
+        let ps: ItemStack = w.pending_returns[i].stack
+        if !ItemStack.is_empty(ps) && ItemKey.is_valid(ps.key) && pr_count < MAX_SAVED_PENDING_RETURNS {
+            pr_count += 1u64
+        }
+    }
+    let flags: u32 = if pr_count > 0u64 { SAVE_FLAG_PENDING_RETURNS } else { 0u32 }
+    if pr_count > 0u64 {
+        b.push_u32_le(pr_count.to_u32())
+        let written: u64 = 0u64
+        for i in 0u64..w.pending_returns.len() {
+            if written >= pr_count { break }
+            let pr: PendingReturn = w.pending_returns[i]
+            if !ItemStack.is_empty(pr.stack) && ItemKey.is_valid(pr.stack.key) {
+                put_pos(mut b, pr.pos)
+                put_stack(mut b, pr.stack)
+                written += 1u64
+            }
+        }
+    }
+
     let out: Vec<u8> = std.bytes.Bytes.into_vec(move b)
     let total: u64 = out.len()
     let csum: u64 = std.hash.xxh64(out.view_of()[SAVE_HEADER_BYTES..total], SAVE_HASH_SEED)
     wire.put_u32_le(mut out.view_of_mut(), 0u64, SAVE_MAGIC)
     wire.put_u32_le(mut out.view_of_mut(), 4u64, SAVE_VERSION)
     wire.put_u32_le(mut out.view_of_mut(), 8u64, total.to_u32())
-    wire.put_u32_le(mut out.view_of_mut(), 12u64, 0u32)
+    wire.put_u32_le(mut out.view_of_mut(), 12u64, flags)
     wire.put_u64_le(mut out.view_of_mut(), 16u64, csum)
     out
 }
@@ -296,7 +322,9 @@ pub fn decode_world_save(raw: [u8], mut w: TsWorld) -> Result<(), SaveError> {
     let decl: u64 = wire.get_u32_le(raw, 8u64).to_u64()
     let flags: u32 = wire.get_u32_le(raw, 12u64)
     let csum: u64 = wire.get_u64_le(raw, 16u64)
-    if magic != SAVE_MAGIC || ver != SAVE_VERSION || flags != 0u32 { return .Err(.BadHeader) }
+    if magic != SAVE_MAGIC || ver != SAVE_VERSION || (flags != 0u32 && flags != SAVE_FLAG_PENDING_RETURNS) {
+        return .Err(.BadHeader)
+    }
     if decl < SAVE_HEADER_BYTES || decl > n { return .Err(.Truncated) }
     if decl != n { return .Err(.Corrupt) }
     let got_csum: u64 = std.hash.xxh64(raw[SAVE_HEADER_BYTES..n], SAVE_HASH_SEED)
@@ -454,6 +482,18 @@ pub fn decode_world_save(raw: [u8], mut w: TsWorld) -> Result<(), SaveError> {
         })
     }
 
+    let pending_returns: Vec<PendingReturn> = Vec.new<PendingReturn>()
+    if (flags & SAVE_FLAG_PENDING_RETURNS) != 0u32 {
+        let .Some(pr_n) = rd_u32(raw, mut c) else { return .Err(.Truncated) }
+        if pr_n.to_u64() > MAX_SAVED_PENDING_RETURNS { return .Err(.Corrupt) }
+        for _i in 0u32..pr_n {
+            let .Some(pp) = rd_pos(raw, mut c) else { return .Err(.Truncated) }
+            let .Some(ps) = rd_stack(raw, mut c) else { return .Err(.Corrupt) }
+            if ItemStack.is_empty(ps) || !ItemKey.is_valid(ps.key) { return .Err(.Corrupt) }
+            pending_returns.push(PendingReturn { player_id: 0u32, pos: pp, stack: ps })
+        }
+    }
+
     if c.off != n { return .Err(.Corrupt) }
 
     // Commit atomically.
@@ -466,6 +506,7 @@ pub fn decode_world_save(raw: [u8], mut w: TsWorld) -> Result<(), SaveError> {
     w.iface_owner = Map.new<Pos3, Pos3>()
     w.conn_ifaces = Map.new<Pos3, Vec<Pos3>>()
     w.remote = move rc
+    w.pending_returns = move pending_returns
     for i in 0u64..w.nodes.len() {
         let p: Pos3 = w.nodes[i].pos
         let k: BlockKind = w.nodes[i].kind

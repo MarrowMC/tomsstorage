@@ -45,6 +45,10 @@ pub struct ItemCatalog {
     pub by_hash: Map<u64, u32>
     /// `fold_resource_id28(item_hash) -> item_hash` (for decoding folded `ResourceKey`s).
     pub by_id28: Map<u32, u64>
+    /// Base `max_stack` (`1..=99`) observed from host `ItemDetails` for `meta_id == 0` items.
+    pub observed_max_stack: Map<u64, i64>
+    /// Per-`(hash, meta_id)` `max_stack` (`1..=99`) observed from host `ItemDetails` for patched stacks.
+    pub observed_key_max_stack: Map<ItemKey, i64>
     /// Whether a host `VCAT` snapshot has been loaded.
     pub vcat_loaded: bool
     /// Cached `namespace -> display mod name` populated from `Core.mod_name_for_namespace`.
@@ -59,6 +63,8 @@ pub fn ItemCatalog.new() -> ItemCatalog {
         items: Vec.new<CatalogItem>(),
         by_hash: Map.new<u64, u32>(),
         by_id28: Map.new<u32, u64>(),
+        observed_max_stack: Map.new<u64, i64>(),
+        observed_key_max_stack: Map.new<ItemKey, i64>(),
         vcat_loaded: false,
         mod_names: Map.new<str, str>(),
         mod_names_loaded: false,
@@ -208,13 +214,57 @@ pub fn ItemCatalog.load_vcat(mut c: ItemCatalog, raw: [u8]) -> u32 {
     added
 }
 
+/// Records an authoritative `max_stack` (`1..=99`) observed from host `ItemDetails` for `key`.
+pub fn ItemCatalog.record_max_stack(mut c: ItemCatalog, key: ItemKey, max_stack: u32, max_damage: u32) {
+    if !ItemKey.is_valid(key) || max_stack == 0u32 { return }
+    let ms: i64 = if max_stack > 99u32 { 99i64 } else { max_stack.to_i64() }
+    if key.meta_id == 0u32 {
+        c.observed_max_stack.insert(key.hash, ms)
+    } else {
+        c.observed_key_max_stack.insert(key, ms)
+        if ms == 1i64 && max_damage > 0u32 && !c.by_hash.contains(key.hash) && !c.observed_max_stack.contains(key.hash) {
+            c.observed_max_stack.insert(key.hash, 1i64)
+        }
+    }
+}
+
+/// Returns `true` when `c` holds an explicit `max_stack` for `key` (from `ItemDetails` or `VCAT`).
+pub fn ItemCatalog.has_max_stack_for(c: ItemCatalog, key: ItemKey) -> bool {
+    if !ItemKey.is_valid(key) { return false }
+    if key.meta_id != 0u32 && c.observed_key_max_stack.contains(key) { return true }
+    c.observed_max_stack.contains(key.hash) || c.by_hash.contains(key.hash)
+}
+
+/// Copies an observed per-key `max_stack` when a stack's `meta_id` is pinned into the Blood range.
+pub fn ItemCatalog.copy_key_max_stack(mut c: ItemCatalog, hash: u64, from_meta: u32, to_meta: u32) {
+    if hash == 0u64 || from_meta == 0u32 || to_meta == 0u32 || from_meta == to_meta { return }
+    let src: ItemKey = ItemKey { hash: hash, meta_id: from_meta }
+    if c.observed_key_max_stack.lookup(src) is .Some(ms) {
+        c.observed_key_max_stack.insert(ItemKey { hash: hash, meta_id: to_meta }, ms)
+    }
+}
+
 /// Returns the maximum stack size for `hash` (`64` when unknown).
 pub fn ItemCatalog.max_stack(c: ItemCatalog, hash: u64) -> i64 {
     if hash == 0u64 { return 64i64 }
+    if c.observed_max_stack.lookup(hash) is .Some(ms) {
+        return ms
+    }
     match c.by_hash.lookup(hash) {
         .Some(idx) => c.items[idx.to_u64()].max_stack,
         .None => 64i64,
     }
+}
+
+/// Returns the maximum stack size for exact `(hash, meta_id)` `key` (`64` when unknown).
+pub fn ItemCatalog.max_stack_for(c: ItemCatalog, key: ItemKey) -> i64 {
+    if key.hash == 0u64 { return 64i64 }
+    if key.meta_id != 0u32 {
+        if c.observed_key_max_stack.lookup(key) is .Some(ms) {
+            return ms
+        }
+    }
+    ItemCatalog.max_stack(c, key.hash)
 }
 
 /// Returns the registry ID string for `hash`, or `""` when unknown.

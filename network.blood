@@ -62,8 +62,12 @@ pub service TsWrite {
     fn crate_spawn(pos: Pos3, key: ItemKey, amount: i64, simulate: bool) -> i64
     /// Extracts up to `max_amount` of `key` from `ItemEntity` stacks in `pos`. Returns exact count extracted.
     fn crate_extract(pos: Pos3, key: ItemKey, max_amount: i64, simulate: bool) -> i64
-    /// Drops `stack` as an in-world `ItemEntity` at `pos`.
-    fn drop_at(pos: Pos3, stack: ItemStack)
+    /// Drops `stack` as in-world `ItemEntity` stacks at `pos`. Returns any undropped remainder.
+    fn drop_at(pos: Pos3, stack: ItemStack) -> ItemStack
+    /// Writes `stack` into `slot` (`0..41`) of `player_id`'s host inventory. Returns `true` when accepted.
+    fn set_player_slot(player_id: u32, slot: u16, stack: ItemStack) -> bool
+    /// Interns canonical `MCP1` component bytes for a Blood-range `meta_id` on the host. Returns `true` when accepted.
+    fn intern_meta(meta_id: u32, raw: [u8]) -> bool
     /// Sets per-outward-face (`0..=5`) weak and strong redstone output (`0..=15`) for a Marrow block at `pos`.
     fn set_redstone_sided(pos: Pos3, weak: [u8; 6], strong: [u8; 6])
     /// Emits a redstone dust particle at the powered torch tip of a `LevelEmitter`.
@@ -406,6 +410,8 @@ pub struct TsWorld {
     pub conn_ifaces: Map<Pos3, Vec<Pos3>>
     /// World-wide Inventory Link channels.
     pub remote: RemoteConnections
+    /// Retryable item stacks owned by the mod awaiting delivery to a player or world drop.
+    pub pending_returns: Vec<PendingReturn>
     /// Blood-range `MCP1` component intern table.
     pub components: component.ComponentInternTable
     /// Active mod configuration.
@@ -422,6 +428,47 @@ pub struct TsWorld {
     pub dirty: bool
 }
 
+/// Retryable item stack owned by the mod awaiting delivery to a player inventory or world drop.
+@derive(Copy, Eq)
+pub struct PendingReturn {
+    /// Target player entity ID (`0` when the stack must be dropped directly at `pos`).
+    pub player_id: u32
+    /// Fallback world drop position in block coordinates.
+    pub pos: Pos3
+    /// Non-empty, valid item stack awaiting delivery.
+    pub stack: ItemStack
+}
+
+/// Pushes a Blood-range `meta_id` to the host via `TsWrite.intern_meta` before emitting a stack.
+pub fn ensure_meta_pushed(comps: component.ComponentInternTable, meta_id: u32) -> bool needs { TsWrite } {
+    if meta_id == 0u32 { return true }
+    if meta_id == META_ID_INVALID { return false }
+    if meta_id < component.BLOOD_META_ID_MIN { return true }
+    let .Some(raw) = component.ComponentInternTable.lookup_by_id(comps, meta_id) else {
+        return true
+    }
+    if raw.len() == 0u64 || raw.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+        return false
+    }
+    if !component.is_valid_canonical_patch(raw) {
+        return false
+    }
+    TsWrite.intern_meta(meta_id, raw)
+}
+
+/// Drops `stack` at `pos`, queuing any undropped remainder into `w.pending_returns` for retry.
+pub fn drop_or_queue(mut w: TsWorld, pos: Pos3, stack: ItemStack) needs { TsWrite } {
+    if ItemStack.is_empty(stack) || !ItemKey.is_valid(stack.key) { return }
+    if !ensure_meta_pushed(w.components, stack.key.meta_id) {
+        TsWorld.queue_pending_return(mut w, 0u32, pos, stack)
+        return
+    }
+    let rem: ItemStack = TsWrite.drop_at(pos, stack)
+    if !ItemStack.is_empty(rem) {
+        TsWorld.queue_pending_return(mut w, 0u32, pos, rem)
+    }
+}
+
 /// Creates a fresh empty `TsWorld`.
 pub fn TsWorld.new() -> TsWorld {
     TsWorld {
@@ -433,6 +480,7 @@ pub fn TsWorld.new() -> TsWorld {
         iface_owner: Map.new<Pos3, Pos3>(),
         conn_ifaces: Map.new<Pos3, Vec<Pos3>>(),
         remote: RemoteConnections.new(),
+        pending_returns: Vec.new<PendingReturn>(),
         components: component.ComponentInternTable.new_blood_range(),
         config: TsConfig.default(),
         catalog: ItemCatalog.new(),
@@ -453,9 +501,28 @@ pub fn TsWorld.clear_world_data(mut w: TsWorld) {
     w.iface_owner = Map.new<Pos3, Pos3>()
     w.conn_ifaces = Map.new<Pos3, Vec<Pos3>>()
     w.remote = RemoteConnections.new()
+    w.pending_returns.clear()
     w.components = component.ComponentInternTable.new_blood_range()
     w.topology_rev += 1u64
     w.dirty = false
+}
+
+/// Enqueues `stack` for retry delivery to `player_id` (or world drop at `pos` when `player_id == 0`).
+pub fn TsWorld.queue_pending_return(mut w: TsWorld, player_id: u32, pos: Pos3, stack: ItemStack) {
+    if ItemStack.is_empty(stack) || !ItemKey.is_valid(stack.key) { return }
+    let max_i64: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+    for i in 0u64..w.pending_returns.len() {
+        let cur: PendingReturn = w.pending_returns[i]
+        if cur.player_id == player_id && cur.pos == pos && cur.stack.key == stack.key {
+            if max_i64 - cur.stack.count >= stack.count {
+                w.pending_returns[i].stack.count = cur.stack.count + stack.count
+                w.dirty = true
+                return
+            }
+        }
+    }
+    w.pending_returns.push(PendingReturn { player_id: player_id, pos: pos, stack: stack })
+    w.dirty = true
 }
 
 /// Returns the node index at `pos`, if any.
@@ -1473,7 +1540,10 @@ pub fn push_to_endpoints(mut w: TsWorld, eps: [MergedEndpoint], stack: ItemStack
     }
     let rem: i64 = stack.count
     let key: ItemKey = stack.key
-    let ms: i64 = ItemCatalog.max_stack(w.catalog, key.hash)
+    if !simulate && !ensure_meta_pushed(w.components, key.meta_id) {
+        return stack
+    }
+    let ms: i64 = ItemCatalog.max_stack_for(w.catalog, key)
     let item_is_shulker: bool = is_shulker_box_id(ItemCatalog.id_of(w.catalog, key.hash))
     let empty_keys: [ItemKey; 0] = []
 
@@ -1687,7 +1757,7 @@ pub fn step_basic_hopper(mut w: TsWorld, pos: Pos3) -> bool needs { TsRead, TsWr
         if !ItemStack.is_empty(rem) {
             let back: ItemStack = push_to_endpoints(mut w, top_eps.view_of(), rem, false)
             if !ItemStack.is_empty(back) {
-                TsWrite.drop_at(pos, back)
+                drop_or_queue(mut w, pos, back)
             }
             if TsWorld.node_idx(w, pos) is .Some(ri) {
                 w.nodes[ri].hopper.cooldown = base_cd
@@ -1797,7 +1867,7 @@ pub fn calc_comparator_level(w: TsWorld, pos: Pos3) -> u8 needs { TsRead } {
     for i in 0u64..ents.len() {
         if ents[i].count <= 0i64 { continue }
         any_item = true
-        let ms: i64 = ItemCatalog.max_stack(w.catalog, ents[i].key.hash)
+        let ms: i64 = ItemCatalog.max_stack_for(w.catalog, ents[i].key)
         let denom: f64 = if ms < 1i64 { 1.0f64 } else { ms.to_f64() }
         fill_sum += ents[i].count.to_f64() / denom
     }

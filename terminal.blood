@@ -6,11 +6,13 @@ namespace tomsstorage
 
 /// Snapshot of a player's 41-slot inventory + carried cursor stack during a server action.
 pub struct PlayerInv {
+    /// Owning player entity ID (`0` in pure unit tests).
+    pub player_id: u32
     /// Slots `0..9` hotbar, `9..36` main, `36..40` armor, `40` offhand.
     pub slots: [ItemStack; 41]
     /// Cursor-carried stack (session-only; refunded on close/break/leave/shutdown).
     pub carried: ItemStack
-    /// Bitmask of slots `0..41` modified during the current action.
+    /// Bitmask of slots `0..41` modified (and committed when written via `try_set`) during the current action.
     pub dirty_mask: u64
     /// True when `carried` was modified during the current action.
     pub carried_dirty: bool
@@ -19,6 +21,7 @@ pub struct PlayerInv {
 /// Creates an empty `PlayerInv`.
 pub fn PlayerInv.empty() -> PlayerInv {
     PlayerInv {
+        player_id: 0u32,
         slots: [ItemStack.empty(); 41],
         carried: ItemStack.empty(),
         dirty_mask: 0u64,
@@ -47,6 +50,30 @@ pub fn PlayerInv.set_carried(mut inv: PlayerInv, st: ItemStack) {
     }
 }
 
+/// Writes `st` through `TsWrite.set_player_slot` (pushing any Blood-range `meta_id` first).
+/// Updates `inv.slots[idx]` and `inv.dirty_mask` only when the host accepts the write.
+pub fn PlayerInv.try_set(
+    mut inv: PlayerInv,
+    comps: component.ComponentInternTable,
+    idx: u64,
+    st: ItemStack,
+) -> bool needs { TsWrite } {
+    if idx >= PLAYER_INV_SLOTS { return false }
+    let norm: ItemStack = if ItemStack.is_empty(st) { ItemStack.empty() } else { st }
+    if inv.slots[idx] == norm { return true }
+    if !ItemStack.is_empty(inv.slots[idx]) && !ItemKey.is_valid(inv.slots[idx].key) { return false }
+    if !ItemStack.is_empty(norm) {
+        if !ItemKey.is_valid(norm.key) { return false }
+        if !ensure_meta_pushed(comps, norm.key.meta_id) { return false }
+    }
+    if !TsWrite.set_player_slot(inv.player_id, idx.to_u16(), norm) {
+        return false
+    }
+    inv.slots[idx] = norm
+    inv.dirty_mask = inv.dirty_mask | (1u64 << idx)
+    true
+}
+
 /// Inserts `stack` into the player's 36 main+hotbar slots (`0..36`), skipping `locked_slot`.
 /// When `hotbar_first` is `true`, scans `0..9` then `9..36` (matching vanilla reverse shift-click).
 /// Returns the uninserted remainder.
@@ -59,7 +86,7 @@ pub fn PlayerInv.insert_main(
     simulate: bool,
 ) -> ItemStack {
     if ItemStack.is_empty(stack) || !ItemKey.is_valid(stack.key) { return stack }
-    let ms: i64 = ItemCatalog.max_stack(cat, stack.key.hash)
+    let ms: i64 = ItemCatalog.max_stack_for(cat, stack.key)
     let rem: i64 = stack.count
     // Pass 0: merge into matching non-empty stacks. Pass 1: fill empty slots.
     for pass in 0u32..2u32 {
@@ -95,15 +122,109 @@ pub fn PlayerInv.insert_main(
     if rem <= 0i64 { ItemStack.empty() } else { ItemStack { key: stack.key, count: rem } }
 }
 
-/// Refunds `inv.carried` into `inv` (`0..36`), dropping any overflow at `drop_pos`.
-pub fn refund_carried(mut inv: PlayerInv, cat: ItemCatalog, locked_slot: u16, drop_pos: Pos3) needs { TsWrite } {
+/// Inserts `stack` into `inv` (`0..36`) via write-through `PlayerInv.try_set`, skipping `locked_slot`.
+/// Only counts slots whose host write succeeded; returns the exact uninserted remainder.
+pub fn PlayerInv.insert_main_live(
+    mut inv: PlayerInv,
+    stack: ItemStack,
+    cat: ItemCatalog,
+    comps: component.ComponentInternTable,
+    hotbar_first: bool,
+    locked_slot: u16,
+) -> ItemStack needs { TsWrite } {
+    if ItemStack.is_empty(stack) || !ItemKey.is_valid(stack.key) { return stack }
+    let ms: i64 = ItemCatalog.max_stack_for(cat, stack.key)
+    let rem: i64 = stack.count
+    for pass in 0u32..2u32 {
+        for step in 0u64..36u64 {
+            if rem <= 0i64 { break }
+            let idx: u64 = if hotbar_first {
+                step
+            } else if step < 27u64 {
+                9u64 + step
+            } else {
+                step - 27u64
+            }
+            if idx == locked_slot.to_u64() { continue }
+            let cur: ItemStack = inv.slots[idx]
+            if pass == 0u32 {
+                if !ItemStack.is_empty(cur) && cur.key == stack.key && cur.count < ms {
+                    let room: i64 = ms - cur.count
+                    let take: i64 = if rem < room { rem } else { room }
+                    if PlayerInv.try_set(mut inv, comps, idx, ItemStack { key: stack.key, count: cur.count + take }) {
+                        rem -= take
+                    }
+                }
+            } else if ItemStack.is_empty(cur) {
+                let take: i64 = if rem < ms { rem } else { ms }
+                if PlayerInv.try_set(mut inv, comps, idx, ItemStack { key: stack.key, count: take }) {
+                    rem -= take
+                }
+            }
+        }
+    }
+    if rem <= 0i64 { ItemStack.empty() } else { ItemStack { key: stack.key, count: rem } }
+}
+
+/// Inserts `stack` into `inv` (`0..36`), drops any overflow at `drop_pos`, and queues any
+/// still-undelivered remainder in `w.pending_returns` so transient host failures never void items.
+pub fn return_or_queue(
+    mut w: TsWorld,
+    mut inv: PlayerInv,
+    stack: ItemStack,
+    hotbar_first: bool,
+    locked_slot: u16,
+    drop_pos: Pos3,
+) needs { TsWrite } {
+    if ItemStack.is_empty(stack) || !ItemKey.is_valid(stack.key) { return }
+    let rem: ItemStack = PlayerInv.insert_main_live(mut inv, stack, w.catalog, w.components, hotbar_first, locked_slot)
+    if ItemStack.is_empty(rem) { return }
+    if !ensure_meta_pushed(w.components, rem.key.meta_id) {
+        TsWorld.queue_pending_return(mut w, inv.player_id, drop_pos, rem)
+        return
+    }
+    let left: ItemStack = TsWrite.drop_at(drop_pos, rem)
+    if !ItemStack.is_empty(left) {
+        TsWorld.queue_pending_return(mut w, inv.player_id, drop_pos, left)
+    }
+}
+
+/// Debits up to the simulated accepted amount from `inv.slots[idx]` before pushing into `eps`,
+/// returning or queuing any unaccepted remainder so a failed slot write can never dupe or void.
+priv fn push_player_slot_to_endpoints(
+    mut w: TsWorld,
+    eps: [MergedEndpoint],
+    mut inv: PlayerInv,
+    idx: u64,
+    locked_slot: u16,
+    drop_pos: Pos3,
+) -> bool needs { TsRead, TsWrite } {
+    let cur: ItemStack = inv.slots[idx]
+    if ItemStack.is_empty(cur) || !ItemKey.is_valid(cur.key) { return false }
+    let sim_rem: ItemStack = push_to_endpoints(mut w, eps, cur, true)
+    let want: i64 = cur.count - sim_rem.count
+    if want <= 0i64 { return false }
+    let keep: i64 = cur.count - want
+    if !PlayerInv.try_set(mut inv, w.components, idx, ItemStack.new(cur.key.hash, cur.key.meta_id, keep)) {
+        return false
+    }
+    let rem: ItemStack = push_to_endpoints(mut w, eps, ItemStack { key: cur.key, count: want }, false)
+    if !ItemStack.is_empty(rem) {
+        let back_slot: ItemStack = ItemStack.new(cur.key.hash, cur.key.meta_id, keep + rem.count)
+        if !PlayerInv.try_set(mut inv, w.components, idx, back_slot) {
+            return_or_queue(mut w, mut inv, rem, true, locked_slot, drop_pos)
+        }
+    }
+    rem.count < want
+}
+
+/// Refunds `inv.carried` into `inv` (`0..36`), dropping overflow at `drop_pos` and queuing any
+/// rejected remainder in `w.pending_returns`.
+pub fn refund_carried(mut w: TsWorld, mut inv: PlayerInv, locked_slot: u16, drop_pos: Pos3) needs { TsWrite } {
     if ItemStack.is_empty(inv.carried) { return }
     let c: ItemStack = inv.carried
     PlayerInv.set_carried(mut inv, ItemStack.empty())
-    let rem: ItemStack = PlayerInv.insert_main(mut inv, c, cat, true, locked_slot, false)
-    if !ItemStack.is_empty(rem) {
-        TsWrite.drop_at(drop_pos, rem)
-    }
+    return_or_queue(mut w, mut inv, c, true, locked_slot, drop_pos)
 }
 
 /// Returns the highest wireless terminal reach (`0` if none) carried in `inv` (`0..36` + offhand `40`).
@@ -618,13 +739,8 @@ pub fn apply_terminal_interact(
         .SpaceClick => {
             let changed: bool = false
             for i in 9u64..36u64 {
-                let st: ItemStack = inv.slots[i]
-                if !ItemStack.is_empty(st) && ItemKey.is_valid(st.key) {
-                    let rem: ItemStack = push_to_endpoints(mut w, eps.view_of(), st, false)
-                    if rem != st {
-                        PlayerInv.set(mut inv, i, rem)
-                        changed = true
-                    }
+                if push_player_slot_to_endpoints(mut w, eps.view_of(), mut inv, i, NO_SLOT, term_pos) {
+                    changed = true
                 }
             }
             changed
@@ -637,7 +753,7 @@ pub fn apply_terminal_interact(
                 rem != cur
             } else {
                 if !ItemKey.is_valid(clicked) { return false }
-                let ms: i64 = ItemCatalog.max_stack(w.catalog, clicked.hash)
+                let ms: i64 = ItemCatalog.max_stack_for(w.catalog, clicked)
                 let pulled: ItemStack = pull_from_endpoints(mut w, eps.view_of(), clicked, ms, false)
                 if ItemStack.is_empty(pulled) { return false }
                 PlayerInv.set_carried(mut inv, pulled)
@@ -646,16 +762,16 @@ pub fn apply_terminal_interact(
         },
         .PullOne => {
             if !ItemKey.is_valid(clicked) { return false }
-            let ms: i64 = ItemCatalog.max_stack(w.catalog, clicked.hash)
+            let ms: i64 = ItemCatalog.max_stack_for(w.catalog, clicked)
             if transfer_one {
                 let sim_rem: ItemStack = PlayerInv.insert_main(mut inv, ItemStack { key: clicked, count: 1i64 }, w.catalog, true, NO_SLOT, true)
                 if !ItemStack.is_empty(sim_rem) { return false }
                 let pulled: ItemStack = pull_from_endpoints(mut w, eps.view_of(), clicked, 1i64, false)
                 if ItemStack.is_empty(pulled) { return false }
-                let rem: ItemStack = PlayerInv.insert_main(mut inv, pulled, w.catalog, true, NO_SLOT, false)
+                let rem: ItemStack = PlayerInv.insert_main_live(mut inv, pulled, w.catalog, w.components, true, NO_SLOT)
                 if !ItemStack.is_empty(rem) {
                     let back: ItemStack = push_to_endpoints(mut w, eps.view_of(), rem, false)
-                    if !ItemStack.is_empty(back) { TsWrite.drop_at(term_pos, back) }
+                    if !ItemStack.is_empty(back) { drop_or_queue(mut w, term_pos, back) }
                 }
                 true
             } else if !ItemStack.is_empty(inv.carried) {
@@ -678,7 +794,7 @@ pub fn apply_terminal_interact(
             let div: i64 = if action == .GetHalf { 2i64 } else { 4i64 }
             if !ItemStack.is_empty(inv.carried) {
                 let cur: ItemStack = inv.carried
-                let ms: i64 = ItemCatalog.max_stack(w.catalog, cur.key.hash)
+                let ms: i64 = ItemCatalog.max_stack_for(w.catalog, cur.key)
                 let base: i64 = if cur.count < ms { cur.count } else { ms }
                 let send_n: i64 = if base / div < 1i64 { 1i64 } else { base / div }
                 let rem: ItemStack = push_to_endpoints(mut w, eps.view_of(), ItemStack { key: cur.key, count: send_n }, false)
@@ -689,7 +805,7 @@ pub fn apply_terminal_interact(
                 if !ItemKey.is_valid(clicked) { return false }
                 let avail: i64 = count_in_endpoints(w, eps.view_of(), clicked)
                 if avail <= 0i64 { return false }
-                let ms: i64 = ItemCatalog.max_stack(w.catalog, clicked.hash)
+                let ms: i64 = ItemCatalog.max_stack_for(w.catalog, clicked)
                 let base: i64 = if avail < ms { avail } else { ms }
                 let want: i64 = if base / div < 1i64 { 1i64 } else { base / div }
                 let pulled: ItemStack = pull_from_endpoints(mut w, eps.view_of(), clicked, want, false)
@@ -700,17 +816,17 @@ pub fn apply_terminal_interact(
         },
         .ShiftPull => {
             if !ItemKey.is_valid(clicked) { return false }
-            let ms: i64 = ItemCatalog.max_stack(w.catalog, clicked.hash)
+            let ms: i64 = ItemCatalog.max_stack_for(w.catalog, clicked)
             // Compute exact player-inventory capacity first so we never over-pull.
             let probe_rem: ItemStack = PlayerInv.insert_main(mut inv, ItemStack { key: clicked, count: ms }, w.catalog, true, NO_SLOT, true)
             let fit: i64 = ms - probe_rem.count
             if fit <= 0i64 { return false }
             let pulled: ItemStack = pull_from_endpoints(mut w, eps.view_of(), clicked, fit, false)
             if ItemStack.is_empty(pulled) { return false }
-            let rem: ItemStack = PlayerInv.insert_main(mut inv, pulled, w.catalog, true, NO_SLOT, false)
+            let rem: ItemStack = PlayerInv.insert_main_live(mut inv, pulled, w.catalog, w.components, true, NO_SLOT)
             if !ItemStack.is_empty(rem) {
                 let back: ItemStack = push_to_endpoints(mut w, eps.view_of(), rem, false)
-                if !ItemStack.is_empty(back) { TsWrite.drop_at(term_pos, back) }
+                if !ItemStack.is_empty(back) { drop_or_queue(mut w, term_pos, back) }
             }
             true
         },
@@ -728,14 +844,19 @@ pub fn apply_basic_slot_click(
 ) -> (ItemStack, ItemStack, ItemStack, bool) {
     let s: ItemStack = slot_st
     let c: ItemStack = carried
+    // Never pick up, merge, swap, or drop a stack poisoned with META_ID_INVALID.
+    if (!ItemStack.is_empty(s) && !ItemKey.is_valid(s.key))
+        || (!ItemStack.is_empty(c) && !ItemKey.is_valid(c.key))
+    {
+        return (s, c, ItemStack.empty(), false)
+    }
     if click.kind == 0u8 || click.kind == 2u8 {
         // LMB (PickupAll / PlaceAll)
         if ItemStack.is_empty(c) {
             if ItemStack.is_empty(s) { return (s, c, ItemStack.empty(), false) }
             return (ItemStack.empty(), s, ItemStack.empty(), true)
         }
-        if !ItemKey.is_valid(c.key) { return (s, c, ItemStack.empty(), false) }
-        let ms0: i64 = ItemCatalog.max_stack(cat, c.key.hash)
+        let ms0: i64 = ItemCatalog.max_stack_for(cat, c.key)
         let cap: i64 = if slot_cap_override > 0i64 && slot_cap_override < ms0 { slot_cap_override } else { ms0 }
         if ItemStack.is_empty(s) {
             let take: i64 = if c.count < cap { c.count } else { cap }
@@ -772,8 +893,7 @@ pub fn apply_basic_slot_click(
                 true,
             )
         }
-        if !ItemKey.is_valid(c.key) { return (s, c, ItemStack.empty(), false) }
-        let ms0: i64 = ItemCatalog.max_stack(cat, c.key.hash)
+        let ms0: i64 = ItemCatalog.max_stack_for(cat, c.key)
         let cap: i64 = if slot_cap_override > 0i64 && slot_cap_override < ms0 { slot_cap_override } else { ms0 }
         if ItemStack.is_empty(s) {
             return (
@@ -829,10 +949,7 @@ pub fn clear_craft_grid(mut w: TsWorld, term_pos: Pos3, mut inv: PlayerInv) -> b
         changed = true
         let rem1: ItemStack = push_to_endpoints(mut w, eps.view_of(), st, false)
         if !ItemStack.is_empty(rem1) {
-            let rem2: ItemStack = PlayerInv.insert_main(mut inv, rem1, w.catalog, false, NO_SLOT, false)
-            if !ItemStack.is_empty(rem2) {
-                TsWrite.drop_at(term_pos, rem2)
-            }
+            return_or_queue(mut w, mut inv, rem1, false, NO_SLOT, term_pos)
         }
     }
     if changed { w.dirty = true }
@@ -856,7 +973,8 @@ priv fn execute_single_craft(
     let cd: i64 = ts_view.crafting_cooldown
     let .Some(cm) = match_terminal_grid(w, term_pos.dim, grid) else { return ItemStack.empty() }
     let out: ItemStack = cm.output
-    let out_ms: i64 = ItemCatalog.max_stack(w.catalog, out.key.hash)
+    if ItemStack.is_empty(out) || !ItemKey.is_valid(out.key) { return ItemStack.empty() }
+    let out_ms: i64 = ItemCatalog.max_stack_for(w.catalog, out.key)
     if to_player_inv {
         if cd + out.count > out_ms { return ItemStack.empty() }
         let probe: ItemStack = PlayerInv.insert_main(mut inv, out, w.catalog, true, NO_SLOT, true)
@@ -881,10 +999,11 @@ priv fn execute_single_craft(
             if ItemStack.is_empty(refilled) && pull_player {
                 for pi in 0u64..36u64 {
                     let ps: ItemStack = inv.slots[pi]
-                    if !ItemStack.is_empty(ps) && ps.key == old.key {
-                        PlayerInv.set(mut inv, pi, ItemStack.new(ps.key.hash, ps.key.meta_id, ps.count - 1i64))
-                        refilled = ItemStack { key: old.key, count: 1i64 }
-                        break
+                    if !ItemStack.is_empty(ps) && ItemKey.is_valid(ps.key) && ps.key == old.key {
+                        if PlayerInv.try_set(mut inv, w.components, pi, ItemStack.new(ps.key.hash, ps.key.meta_id, ps.count - 1i64)) {
+                            refilled = ItemStack { key: old.key, count: 1i64 }
+                            break
+                        }
                     }
                 }
             }
@@ -922,8 +1041,7 @@ priv fn execute_single_craft(
         w.terminals.insert(term_pos, move ts)
     }
     if to_player_inv {
-        let r: ItemStack = PlayerInv.insert_main(mut inv, out, w.catalog, true, NO_SLOT, false)
-        if !ItemStack.is_empty(r) { TsWrite.drop_at(term_pos, r) }
+        return_or_queue(mut w, mut inv, out, true, NO_SLOT, term_pos)
     } else if ItemStack.is_empty(inv.carried) {
         PlayerInv.set_carried(mut inv, out)
     } else {
@@ -932,8 +1050,7 @@ priv fn execute_single_craft(
     for ri in 0u64..overflow_rems.len() {
         let r1: ItemStack = push_to_endpoints(mut w, eps, overflow_rems[ri], false)
         if !ItemStack.is_empty(r1) {
-            let r2: ItemStack = PlayerInv.insert_main(mut inv, r1, w.catalog, false, NO_SLOT, false)
-            if !ItemStack.is_empty(r2) { TsWrite.drop_at(term_pos, r2) }
+            return_or_queue(mut w, mut inv, r1, false, NO_SLOT, term_pos)
         }
     }
     w.dirty = true
@@ -992,7 +1109,12 @@ pub fn apply_craft_slot_click(
         if bi >= 9u64 { return false }
         let bs: ItemStack = inv.slots[bi]
         if bs == cur { return false }
-        PlayerInv.set(mut inv, bi, cur)
+        if (!ItemStack.is_empty(bs) && !ItemKey.is_valid(bs.key))
+            || (!ItemStack.is_empty(cur) && !ItemKey.is_valid(cur.key))
+        {
+            return false
+        }
+        if !PlayerInv.try_set(mut inv, w.components, bi, cur) { return false }
         if w.terminals.remove(term_pos) is .Some(ts0) {
             let ts: TerminalState = move ts0
             ts.craft_grid[si] = bs
@@ -1012,7 +1134,7 @@ pub fn apply_craft_slot_click(
         w.terminals.insert(term_pos, move ts)
     }
     if !ItemStack.is_empty(drop) {
-        TsWrite.drop_at(term_pos, drop)
+        drop_or_queue(mut w, term_pos, drop)
     }
     refresh_terminal_craft_result_live(mut w, term_pos)
     w.dirty = true
@@ -1092,7 +1214,7 @@ pub fn apply_jei_transfer(
             need_slot[si] = true
             if batch > 0i64 {
                 let prev: ItemStack = target_grid[gi]
-                if ItemStack.is_empty(prev) || prev.count >= ItemCatalog.max_stack(w.catalog, prev.key.hash) {
+                if ItemStack.is_empty(prev) || prev.count >= ItemCatalog.max_stack_for(w.catalog, prev.key) {
                     batch_ok = false
                     break
                 }
@@ -1109,10 +1231,11 @@ pub fn apply_jei_transfer(
                 pulled = pull_from_endpoints(mut w, eps.view_of(), ck, 1i64, false)
                 if ItemStack.is_empty(pulled) {
                     for pi in 0u64..36u64 {
-                        if inv.slots[pi].key == ck && inv.slots[pi].count > 0i64 {
-                            PlayerInv.set(mut inv, pi, ItemStack.new(ck.hash, ck.meta_id, inv.slots[pi].count - 1i64))
-                            pulled = ItemStack { key: ck, count: 1i64 }
-                            break
+                        if ItemKey.is_valid(ck) && inv.slots[pi].key == ck && inv.slots[pi].count > 0i64 {
+                            if PlayerInv.try_set(mut inv, w.components, pi, ItemStack.new(ck.hash, ck.meta_id, inv.slots[pi].count - 1i64)) {
+                                pulled = ItemStack { key: ck, count: 1i64 }
+                                break
+                            }
                         }
                     }
                 }
@@ -1135,9 +1258,10 @@ pub fn apply_jei_transfer(
                         if !ItemStack.is_empty(ps) && ItemKey.is_valid(ps.key)
                             && CraftSlot.matches(w.recipes.recipes[ridx].slots[si], ps.key.hash, w.tags)
                         {
-                            PlayerInv.set(mut inv, pi, ItemStack.new(ps.key.hash, ps.key.meta_id, ps.count - 1i64))
-                            pulled = ItemStack { key: ps.key, count: 1i64 }
-                            break
+                            if PlayerInv.try_set(mut inv, w.components, pi, ItemStack.new(ps.key.hash, ps.key.meta_id, ps.count - 1i64)) {
+                                pulled = ItemStack { key: ps.key, count: 1i64 }
+                                break
+                            }
                         }
                     }
                 }
@@ -1185,13 +1309,16 @@ priv fn read_filter_meta(w: TsWorld, host: FilterHost, inv: PlayerInv) -> u32 {
     }
 }
 
-priv fn write_filter_meta(mut w: TsWorld, host: FilterHost, mut inv: PlayerInv, new_meta: u32) {
+priv fn write_filter_meta(mut w: TsWorld, host: FilterHost, mut inv: PlayerInv, new_meta: u32) -> bool needs { TsWrite } {
+    if new_meta == META_ID_INVALID { return false }
     match host {
         .PlayerSlot { slot } => {
             let su: u64 = slot.to_u64()
             if su < PLAYER_INV_SLOTS && !ItemStack.is_empty(inv.slots[su]) {
                 let h: u64 = inv.slots[su].key.hash
-                PlayerInv.set(mut inv, su, ItemStack.new(h, new_meta, 1i64))
+                PlayerInv.try_set(mut inv, w.components, su, ItemStack.new(h, new_meta, 1i64))
+            } else {
+                false
             }
         },
         .BlockFilterAt { pos } => {
@@ -1202,6 +1329,9 @@ priv fn write_filter_meta(mut w: TsWorld, host: FilterHost, mut inv: PlayerInv, 
                 }
                 w.block_filters.insert(pos, move bf)
                 w.dirty = true
+                true
+            } else {
+                false
             }
         },
     }
@@ -1225,25 +1355,31 @@ pub fn apply_player_slot_click(
     if click.kind == 5u8 && click.arg.to_u16() == sess.locked_slot { return false }
 
     let cur: ItemStack = inv.slots[su]
+    if !ItemStack.is_empty(cur) && !ItemKey.is_valid(cur.key) { return false }
 
     // Shift-click (QuickMove) routes according to the active screen.
     if click.kind == 4u8 {
         if ItemStack.is_empty(cur) { return false }
         if sess.screen_id == SCREEN_STORAGE_TERMINAL || sess.screen_id == SCREEN_CRAFTING_TERMINAL {
             let eps: Vec<MergedEndpoint> = terminal_endpoints(w, sess.pos)
-            let rem: ItemStack = push_to_endpoints(mut w, eps.view_of(), cur, false)
-            if rem == cur { return false }
-            PlayerInv.set(mut inv, su, rem)
-            return true
+            return push_player_slot_to_endpoints(mut w, eps.view_of(), mut inv, su, sess.locked_slot, drop_pos)
         }
         if sess.screen_id == SCREEN_FILING_CABINET {
-            let ms: i64 = ItemCatalog.max_stack(w.catalog, cur.key.hash)
+            let ms: i64 = ItemCatalog.max_stack_for(w.catalog, cur.key)
             if w.cabinets.remove(sess.pos) is .Some(fc0) {
                 let fc: FilingCabinet = move fc0
-                let put: i64 = FilingCabinet.insert(mut fc, cur.key, cur.count, ms, false)
+                let can_put: i64 = FilingCabinet.insert(mut fc, cur.key, cur.count, ms, true)
+                let put: i64 = 0i64
+                let debited: bool = false
+                if can_put > 0i64 && PlayerInv.try_set(mut inv, w.components, su, ItemStack.new(cur.key.hash, cur.key.meta_id, cur.count - can_put)) {
+                    debited = true
+                    put = FilingCabinet.insert(mut fc, cur.key, can_put, ms, false)
+                }
                 w.cabinets.insert(sess.pos, move fc)
+                if debited && put < can_put {
+                    return_or_queue(mut w, mut inv, ItemStack { key: cur.key, count: can_put - put }, true, sess.locked_slot, drop_pos)
+                }
                 if put > 0i64 {
-                    PlayerInv.set(mut inv, su, ItemStack.new(cur.key.hash, cur.key.meta_id, cur.count - put))
                     w.dirty = true
                     return true
                 }
@@ -1272,8 +1408,7 @@ pub fn apply_player_slot_click(
                     d.slots[i] = cur.key
                     let enc: Vec<u8> = encode_simple_filter(d)
                     let nm: u32 = intern_single_comp(mut w.components, COMP_SIMPLE_FILTER, enc.view_of())
-                    write_filter_meta(mut w, sess.filter_host, mut inv, nm)
-                    return true
+                    return write_filter_meta(mut w, sess.filter_host, mut inv, nm)
                 }
             }
             return false
@@ -1288,13 +1423,37 @@ pub fn apply_player_slot_click(
         return false
     }
 
-    // Hotbar swap (number key 1..9).
+    // Hotbar swap (number key 1..9): debit first so a mid-swap host rejection never duplicates items.
     if click.kind == 5u8 {
         let bi: u64 = click.arg.to_u64()
         if bi >= 9u64 || bi == su { return false }
         let bs: ItemStack = inv.slots[bi]
-        PlayerInv.set(mut inv, su, bs)
-        PlayerInv.set(mut inv, bi, cur)
+        if !ItemStack.is_empty(bs) && !ItemKey.is_valid(bs.key) { return false }
+        if cur == bs { return false }
+        if ItemStack.is_empty(cur) {
+            if !PlayerInv.try_set(mut inv, w.components, bi, ItemStack.empty()) { return false }
+            if !PlayerInv.try_set(mut inv, w.components, su, bs) {
+                return_or_queue(mut w, mut inv, bs, true, sess.locked_slot, drop_pos)
+            }
+            return true
+        }
+        if ItemStack.is_empty(bs) {
+            if !PlayerInv.try_set(mut inv, w.components, su, ItemStack.empty()) { return false }
+            if !PlayerInv.try_set(mut inv, w.components, bi, cur) {
+                return_or_queue(mut w, mut inv, cur, true, sess.locked_slot, drop_pos)
+            }
+            return true
+        }
+        if !PlayerInv.try_set(mut inv, w.components, su, ItemStack.empty()) { return false }
+        if !PlayerInv.try_set(mut inv, w.components, bi, cur) {
+            if !PlayerInv.try_set(mut inv, w.components, su, cur) {
+                return_or_queue(mut w, mut inv, cur, true, sess.locked_slot, drop_pos)
+            }
+            return false
+        }
+        if !PlayerInv.try_set(mut inv, w.components, su, bs) {
+            return_or_queue(mut w, mut inv, bs, true, sess.locked_slot, drop_pos)
+        }
         return true
     }
 
@@ -1303,13 +1462,13 @@ pub fn apply_player_slot_click(
     if click.kind == 7u8 {
         if ItemStack.is_empty(inv.carried) {
             if ItemStack.is_empty(cur) { return false }
+            if !PlayerInv.try_set(mut inv, w.components, su, ItemStack.empty()) { return false }
             PlayerInv.set_carried(mut inv, cur)
-            PlayerInv.set(mut inv, su, ItemStack.empty())
             return true
         }
         let ck: ItemKey = inv.carried.key
         if !ItemKey.is_valid(ck) { return false }
-        let ms: i64 = ItemCatalog.max_stack(w.catalog, ck.hash)
+        let ms: i64 = ItemCatalog.max_stack_for(w.catalog, ck)
         let have: i64 = inv.carried.count
         if have >= ms { return false }
         let changed: bool = false
@@ -1319,9 +1478,10 @@ pub fn apply_player_slot_click(
             let st: ItemStack = inv.slots[i]
             if !ItemStack.is_empty(st) && st.key == ck {
                 let take: i64 = if ms - have < st.count { ms - have } else { st.count }
-                PlayerInv.set(mut inv, i, ItemStack.new(ck.hash, ck.meta_id, st.count - take))
-                have += take
-                changed = true
+                if PlayerInv.try_set(mut inv, w.components, i, ItemStack.new(ck.hash, ck.meta_id, st.count - take)) {
+                    have += take
+                    changed = true
+                }
             }
         }
         if changed {
@@ -1332,10 +1492,10 @@ pub fn apply_player_slot_click(
 
     let (ns, nc, drop, ch) = apply_basic_slot_click(cur, inv.carried, click, w.catalog, 0i64)
     if !ch { return false }
-    PlayerInv.set(mut inv, su, ns)
+    if !PlayerInv.try_set(mut inv, w.components, su, ns) { return false }
     PlayerInv.set_carried(mut inv, nc)
     if !ItemStack.is_empty(drop) {
-        TsWrite.drop_at(drop_pos, drop)
+        drop_or_queue(mut w, drop_pos, drop)
     }
     true
 }
@@ -1388,7 +1548,7 @@ pub fn dispatch_c2s(
         if !can_interact_terminal(w, bp, caller, inv, false) {
             return DispatchOutcome { ok: false, close_screen: false, open_screen: 0u16, toast: "Terminal out of range" }
         }
-        refund_carried(mut inv, w.catalog, sess.locked_slot, drop_pos)
+        refund_carried(mut w, mut inv, sess.locked_slot, drop_pos)
         let sid: u16 = if k == .CraftingTerminal { SCREEN_CRAFTING_TERMINAL } else { SCREEN_STORAGE_TERMINAL }
         sess.player_id = caller.player_id
         sess.screen_id = sid
@@ -1406,7 +1566,7 @@ pub fn dispatch_c2s(
         return out_no()
     }
     if pkt.body is .CloseScreen {
-        refund_carried(mut inv, w.catalog, sess.locked_slot, drop_pos)
+        refund_carried(mut w, mut inv, sess.locked_slot, drop_pos)
         sess.carried = ItemStack.empty()
         sess.screen_id = SCREEN_NONE
         sess.locked_slot = NO_SLOT
@@ -1414,7 +1574,7 @@ pub fn dispatch_c2s(
         return DispatchOutcome { ok: true, close_screen: true, open_screen: 0u16, toast: "" }
     }
     if !is_session_valid(w, sess, caller, inv) {
-        refund_carried(mut inv, w.catalog, sess.locked_slot, drop_pos)
+        refund_carried(mut w, mut inv, sess.locked_slot, drop_pos)
         sess.carried = ItemStack.empty()
         sess.screen_id = SCREEN_NONE
         sess.locked_slot = NO_SLOT
@@ -1495,8 +1655,7 @@ pub fn dispatch_c2s(
             }
             let enc: Vec<u8> = encode_simple_filter(d)
             let nm: u32 = intern_single_comp(mut w.components, COMP_SIMPLE_FILTER, enc.view_of())
-            write_filter_meta(mut w, sess.filter_host, mut inv, nm)
-            out_ok()
+            if write_filter_meta(mut w, sess.filter_host, mut inv, nm) { out_ok() } else { out_no() }
         },
         .FilterToggle { which, value } => {
             if sess.screen_id == SCREEN_ITEM_FILTER {
@@ -1505,16 +1664,14 @@ pub fn dispatch_c2s(
                 if which == 0u8 { d.match_comp = value } else { d.allow_list = value }
                 let enc: Vec<u8> = encode_simple_filter(d)
                 let nm: u32 = intern_single_comp(mut w.components, COMP_SIMPLE_FILTER, enc.view_of())
-                write_filter_meta(mut w, sess.filter_host, mut inv, nm)
-                out_ok()
+                if write_filter_meta(mut w, sess.filter_host, mut inv, nm) { out_ok() } else { out_no() }
             } else if sess.screen_id == SCREEN_TAG_FILTER && which == 1u8 {
                 let mid: u32 = read_filter_meta(w, sess.filter_host, inv)
                 let d: TagFilterData = lookup_tag_filter(w.components, mid)
                 d.allow_list = value
                 let enc: Vec<u8> = encode_tag_filter(d)
                 let nm: u32 = intern_single_comp(mut w.components, COMP_TAG_FILTER, enc.view_of())
-                write_filter_meta(mut w, sess.filter_host, mut inv, nm)
-                out_ok()
+                if write_filter_meta(mut w, sess.filter_host, mut inv, nm) { out_ok() } else { out_no() }
             } else { out_no() }
         },
         .TagFilterEdit { add, tag_id } => {
@@ -1545,8 +1702,7 @@ pub fn dispatch_c2s(
             }
             let enc: Vec<u8> = encode_tag_filter(d)
             let nm: u32 = intern_single_comp(mut w.components, COMP_TAG_FILTER, enc.view_of())
-            write_filter_meta(mut w, sess.filter_host, mut inv, nm)
-            out_ok()
+            if write_filter_meta(mut w, sess.filter_host, mut inv, nm) { out_ok() } else { out_no() }
         },
         .TagSampleSlot { right_click: _rc } => {
             if sess.screen_id != SCREEN_TAG_FILTER { return out_no() }
@@ -1563,10 +1719,9 @@ pub fn dispatch_c2s(
                 // Clear configuration and drop/refund any stored filter item.
                 let fi: ItemStack = TsWorld.remove_block_filter(mut w, sess.pos)
                 if !ItemStack.is_empty(fi) {
-                    let rem: ItemStack = PlayerInv.insert_main(mut inv, fi, w.catalog, true, sess.locked_slot, false)
-                    if !ItemStack.is_empty(rem) { TsWrite.drop_at(sess.pos, rem) }
+                    return_or_queue(mut w, mut inv, fi, true, sess.locked_slot, sess.pos)
                 }
-                refund_carried(mut inv, w.catalog, sess.locked_slot, drop_pos)
+                refund_carried(mut w, mut inv, sess.locked_slot, drop_pos)
                 sess.screen_id = SCREEN_NONE
                 sess.locked_slot = NO_SLOT
                 return DispatchOutcome { ok: true, close_screen: true, open_screen: 0u16, toast: "" }
@@ -1589,8 +1744,9 @@ pub fn dispatch_c2s(
                     for i in 0u64..bf.connected.len() { cd.selection.push(bf.connected[i]) }
                     let enc: Vec<u8> = encode_configurator(cd)
                     let nm: u32 = intern_single_comp(mut w.components, COMP_CONFIGURATOR, enc.view_of())
-                    PlayerInv.set(mut inv, ls, ItemStack.new(ts_hash(ITM_CONFIGURATOR), nm, 1i64))
-                    close_now = true
+                    if PlayerInv.try_set(mut inv, w.components, ls, ItemStack.new(ts_hash(ITM_CONFIGURATOR), nm, 1i64)) {
+                        close_now = true
+                    }
                 }
             } else if mode == 2u8 {
                 BlockFilter.reset_connected(mut bf)
@@ -1612,7 +1768,7 @@ pub fn dispatch_c2s(
             w.topology_rev += 1u64
             w.dirty = true
             if close_now {
-                refund_carried(mut inv, w.catalog, sess.locked_slot, drop_pos)
+                refund_carried(mut w, mut inv, sess.locked_slot, drop_pos)
                 sess.screen_id = SCREEN_NONE
                 sess.locked_slot = NO_SLOT
                 return DispatchOutcome { ok: true, close_screen: true, open_screen: 0u16, toast: "" }
@@ -1655,7 +1811,7 @@ pub fn dispatch_c2s(
             w.block_filters.insert(sess.pos, move bf)
             if !ch { return out_no() }
             PlayerInv.set_carried(mut inv, nc)
-            if !ItemStack.is_empty(drop) { TsWrite.drop_at(drop_pos, drop) }
+            if !ItemStack.is_empty(drop) { drop_or_queue(mut w, drop_pos, drop) }
             w.dirty = true
             out_ok()
         },
@@ -1713,9 +1869,9 @@ pub fn dispatch_c2s(
             let changed: bool = false
             if click.kind == 4u8 {
                 if !ItemStack.is_empty(cur) {
-                    let rem: ItemStack = PlayerInv.insert_main(mut inv, cur, w.catalog, true, NO_SLOT, false)
-                    if ItemStack.is_empty(rem) {
-                        let _ = FilingCabinet.set(mut fc, su, ItemStack.empty())
+                    let rem: ItemStack = PlayerInv.insert_main_live(mut inv, cur, w.catalog, w.components, true, NO_SLOT)
+                    if rem != cur {
+                        let _ = FilingCabinet.set(mut fc, su, rem)
                         changed = true
                     }
                 }
@@ -1724,23 +1880,26 @@ pub fn dispatch_c2s(
                 if bi < 9u64 {
                     let bs: ItemStack = inv.slots[bi]
                     let can_in: bool = ItemStack.is_empty(bs)
-                        || (bs.count == 1i64 && ItemCatalog.max_stack(w.catalog, bs.key.hash) == 1i64
+                        || (ItemKey.is_valid(bs.key) && bs.count == 1i64 && ItemCatalog.max_stack_for(w.catalog, bs.key) == 1i64
                             && (FilingCabinet.can_place(fc, bs.key, 1i64) || (fc.used_count == 1u32 && !ItemStack.is_empty(cur))))
-                    if can_in && FilingCabinet.set(mut fc, su, bs) {
-                        PlayerInv.set(mut inv, bi, cur)
-                        changed = true
+                    if can_in && bs != cur && FilingCabinet.set(mut fc, su, bs) {
+                        if PlayerInv.try_set(mut inv, w.components, bi, cur) {
+                            changed = true
+                        } else {
+                            let _ = FilingCabinet.set(mut fc, su, cur)
+                        }
                     }
                 }
             } else {
                 let c_ok: bool = ItemStack.is_empty(inv.carried)
-                    || (ItemCatalog.max_stack(w.catalog, inv.carried.key.hash) == 1i64
+                    || (ItemKey.is_valid(inv.carried.key) && ItemCatalog.max_stack_for(w.catalog, inv.carried.key) == 1i64
                         && (FilingCabinet.can_place(fc, inv.carried.key, 1i64) || (fc.used_count == 1u32 && !ItemStack.is_empty(cur))))
                 if c_ok {
                     let eff: WireSlotClick = if click.kind == 7u8 { WireSlotClick { kind: 0u8, arg: 0u8 } } else { click }
                     let (ns, nc, drop, ch) = apply_basic_slot_click(cur, inv.carried, eff, w.catalog, 1i64)
                     if ch && FilingCabinet.set(mut fc, su, ns) {
                         PlayerInv.set_carried(mut inv, nc)
-                        if !ItemStack.is_empty(drop) { TsWrite.drop_at(drop_pos, drop) }
+                        if !ItemStack.is_empty(drop) { drop_or_queue(mut w, drop_pos, drop) }
                         changed = true
                     }
                 }
@@ -1766,8 +1925,7 @@ pub fn dispatch_c2s(
                 d.slots[slot.to_u64()] = key
                 let enc: Vec<u8> = encode_simple_filter(d)
                 let nm: u32 = intern_single_comp(mut w.components, COMP_SIMPLE_FILTER, enc.view_of())
-                write_filter_meta(mut w, sess.filter_host, mut inv, nm)
-                return out_ok()
+                return if write_filter_meta(mut w, sess.filter_host, mut inv, nm) { out_ok() } else { out_no() }
             } else if sess.screen_id == SCREEN_TAG_FILTER && slot == 0u8 {
                 sess.tag_sample = key
                 return out_ok()
