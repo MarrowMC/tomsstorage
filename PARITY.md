@@ -3,9 +3,9 @@
 - **Upstream:** `https://github.com/tom5454/Toms-Storage` (`snapshot` branch, version `2.13.0`, Minecraft `26.4`)
 - **Pinned commit:** `1f77614b58ebfebb189c5634d840fcd9eddbc8f8` (2026-12-11)
 - **License:** MIT (`LICENSE` blob `0b6a212b940891e07ec02e22f5d0d19cdd7845d6`)
-- **Marrow snapshot verified:** `47465913` (`marrow 0.3.7`, `SDK_SCHEMA_HASH=0x820F30BED43AFD52`, `ABI_SCHEMA_HASH=0x85489C13272F9C82`)
+- **Marrow snapshot verified:** `40b25370` (`marrow 0.3.8`, `SDK_SCHEMA_HASH=0x4300B5E946B6B30F`)
 - **Target Minecraft:** `26.4.1`
-- **Overall status:** `100%` (`SHIPPED` `v0.0.1`: `0` remaining, `0` blocked; `marrow check --strict-wiring` 0 violations, `marrow test` 17/17, live `26.4.1` E2E 904/904 with save/quit/relaunch at `1280x720` `guiScale: 2`, 138/138 at `3440x1440` `guiScale: 3`, 57/57 JEI co-load, 677/677 demo recording)
+- **Overall status:** `100%` (`SHIPPED` `v0.0.2`: `0` remaining, `0` blocked; `marrow check --strict-wiring` 0 violations, `marrow test` 18/18, live `26.4.1` E2E 904/904 with save/quit/relaunch at `1280x720` `guiScale: 2`, 138/138 at `3440x1440` `guiScale: 3`, 57/57 JEI co-load, 677/677 demo recording)
 
 ## Summary Counts
 
