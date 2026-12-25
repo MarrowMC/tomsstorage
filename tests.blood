@@ -385,9 +385,16 @@ priv layer MemTsWrite(m: std.sync.Shared<std.sync.Mutex<MemEnv>>): TsWrite {
             done
         })
     }
-    fn drop_at(_pos: Pos3, stack: ItemStack) {
-        if ItemStack.is_empty(stack) { return }
+    fn drop_at(_pos: Pos3, stack: ItemStack) -> ItemStack {
+        if ItemStack.is_empty(stack) { return ItemStack.empty() }
         std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| { e.drops.push(stack) })
+        ItemStack.empty()
+    }
+    fn set_player_slot(_player_id: u32, _slot: u16, _stack: ItemStack) -> bool {
+        true
+    }
+    fn intern_meta(_meta_id: u32, _raw: [u8]) -> bool {
+        true
     }
     fn set_redstone_sided(pos: Pos3, weak: [u8; 6], strong: [u8; 6]) {
         std.sync.Shared.with_mutex<MemEnv, ()>(m, |mut e: MemEnv| {
@@ -1050,7 +1057,7 @@ test "seeded 500-step randomized conservation fuzz (zero dupe, zero void, meta_i
             }
         }
         // Refund cursor on close and verify zero shulker-in-shulker.
-        refund_carried(mut inv, w.catalog, NO_SLOT, term)
+        refund_carried(mut w, mut inv, NO_SLOT, term)
         assert ItemStack.is_empty(inv.carried)
         for s in 0u16..27u16 {
             assert TsRead.vanilla_slot(pos3(0i32, -1i32, 64i32, 0i32), FACE_NONE, s).key.hash != mc_hash("shulker_box")
@@ -1393,4 +1400,188 @@ test "gap_wiring_wire_box_beam_no_depth" {
     assert (segs[0u64].uv_flags[0u64] & marrow.BEAM_NO_DEPTH) != 0u16
     assert (segs[0u64].uv_flags[0u64] & marrow.BEAM_PIXEL_WIDTH) != 0u16
     assert segs[0u64].width == 2.0f32
+}
+
+priv fn sim_count_item(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, item_hash: u64) -> i64 needs { marrow.WorldRead } {
+    let total: i64 = 0i64
+    for i in 0u64..PLAYER_INV_SLOTS {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, i.to_u16())
+        if sh.key.bits == item_hash && sh.amount > 0i64 {
+            total += sh.amount
+        }
+    }
+    let dropped: i64 = std.sync.Shared.with_mutex<marrow.SimState, i64>(sim, |mut s: marrow.SimState| -> i64 {
+        let d: i64 = 0i64
+        for i in 0u64..s.dropped_items.len() {
+            if s.dropped_items[i].stack.key.bits == item_hash && s.dropped_items[i].stack.amount > 0i64 {
+                d += s.dropped_items[i].stack.amount
+            }
+        }
+        d
+    })
+    total + dropped
+}
+
+priv fn sim_send_c2s(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, pkt: C2sPacket) {
+    let raw: Vec<u8> = encode_c2s(pkt)
+    marrow.sim_push_packet(sim, marrow.channel_hash(CHAN_C2S), pid, raw.view_of())
+}
+
+test "conservation: mirrored max_stack, full-inv drop, faulted slot writes, and reload recovery" {
+    // 1. META_ID_INVALID stacks are never picked up, swapped, or dropped.
+    let cat0: ItemCatalog = ItemCatalog.new()
+    let poisoned: ItemStack = ItemStack.new(mc_hash("paper"), META_ID_INVALID, 1i64)
+    let dirt1: ItemStack = ItemStack.new(mc_hash("dirt"), 0u32, 1i64)
+    let (_ns0, _nc0, _dr0, ch0) = apply_basic_slot_click(poisoned, ItemStack.empty(), WireSlotClick { kind: 0u8, arg: 0u8 }, cat0, 0i64)
+    let (_ns1, _nc1, _dr1, ch1) = apply_basic_slot_click(poisoned, dirt1, WireSlotClick { kind: 0u8, arg: 0u8 }, cat0, 0i64)
+    let (_ns2, _nc2, _dr2, ch2) = apply_basic_slot_click(poisoned, ItemStack.empty(), WireSlotClick { kind: 6u8, arg: 0u8 }, cat0, 0i64)
+    assert !ch0 && !ch1 && !ch2
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let pid: u32 = 1u32
+    let _eid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.0f64 })
+    let empty_boxes: [f32; 0] = []
+    marrow.sim_register_block_state(sim, 20u32, "toms_storage:level_emitter[facing=north,powered=false]", true, marrow.BLOCK_KNOWN, 2.0f32, empty_boxes)
+
+    let pick_h: u64 = mc_hash("diamond_pickaxe")
+    let pearl_h: u64 = mc_hash("ender_pearl")
+    let dirt_h: u64 = mc_hash("dirt")
+    let cobble_h: u64 = mc_hash("cobblestone")
+    let iron_h: u64 = mc_hash("iron_ingot")
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        assert marrow.WorldWrite.chunk_force(0i32, 0i32, 0i32, true)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 20u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let ev: marrow.EventContext = marrow.event_context_empty()
+            ev.player_id = pid
+            ev.x = 0i32
+            ev.y = 64i32
+            ev.z = 0i32
+            ev.block_hash = ts_hash(BLK_LEVEL_EMITTER)
+            s.current_event = ev
+        })
+        assert on_block_place()
+
+        // 2. Two diamond pickaxes (max_stack = 1) and two ender pearl stacks (9 + 11, max_stack = 16)
+        //    with no VCAT loaded: pick up and close must respect player_item_details and never void.
+        assert marrow.WorldWrite.set_player_slot(pid, 3u16, ItemStack.to_handle(ItemStack.new(pick_h, 0u32, 1i64)))
+        assert marrow.WorldWrite.set_player_slot(pid, 4u16, ItemStack.to_handle(ItemStack.new(pick_h, 0u32, 1i64)))
+        assert marrow.WorldWrite.set_player_slot(pid, 2u16, ItemStack.to_handle(ItemStack.new(pearl_h, 0u32, 9i64)))
+        assert marrow.WorldWrite.set_player_slot(pid, 10u16, ItemStack.to_handle(ItemStack.new(pearl_h, 0u32, 11i64)))
+        marrow.sim_set_player_item_details(sim, pid, 3u16, marrow.sim_item_details_new(1u32, 0u32, 1561u32, 0u64, 0u32, "Diamond Pickaxe", "", [], [], "", "", []))
+        marrow.sim_set_player_item_details(sim, pid, 4u16, marrow.sim_item_details_new(1u32, 0u32, 1561u32, 0u64, 0u32, "Diamond Pickaxe", "", [], [], "", "", []))
+        marrow.sim_set_player_item_details(sim, pid, 2u16, marrow.sim_item_details_new(16u32, 0u32, 0u32, 0u64, 0u32, "Ender Pearl", "", [], [], "", "", []))
+        marrow.sim_set_player_item_details(sim, pid, 10u16, marrow.sim_item_details_new(16u32, 0u32, 0u32, 0u64, 0u32, "Ender Pearl", "", [], [], "", "", []))
+
+        assert on_block_interact()
+        sim_send_c2s(sim, pid, C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 1u32, body: .PlayerSlot { slot: 4u16, click: WireSlotClick { kind: 0u8, arg: 0u8 } } })
+        sim_send_c2s(sim, pid, C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 1u32, body: .CloseScreen })
+        let _n1: u32 = on_net_c2s()
+        assert sim_count_item(sim, pid, pick_h) == 2i64
+        assert marrow.WorldRead.player_slot_get(pid, 3u16).amount == 1i64
+
+        assert on_block_interact()
+        sim_send_c2s(sim, pid, C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 1u32, body: .PlayerSlot { slot: 10u16, click: WireSlotClick { kind: 0u8, arg: 0u8 } } })
+        sim_send_c2s(sim, pid, C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 1u32, body: .CloseScreen })
+        let _n2: u32 = on_net_c2s()
+        assert sim_count_item(sim, pid, pearl_h) == 20i64
+        assert marrow.WorldRead.player_slot_get(pid, 2u16).amount == 16i64
+
+        // Clear slots for fault-injection scenarios.
+        for i in 0u64..36u64 {
+            assert marrow.WorldWrite.set_player_slot(pid, i.to_u16(), marrow.stack_handle_empty())
+        }
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.frame += 10u64 })
+
+        // 3. Faulted pickup must not duplicate into carried.
+        assert marrow.WorldWrite.set_player_slot(pid, 14u16, ItemStack.to_handle(ItemStack.new(dirt_h, 0u32, 64i64)))
+        assert on_block_interact()
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig { mask: marrow.SIM_FAULT_SET_PLAYER_SLOT, skip: 0u16, count: marrow.SIM_FAULT_COUNT_ALL })
+        sim_send_c2s(sim, pid, C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 1u32, body: .PlayerSlot { slot: 14u16, click: WireSlotClick { kind: 0u8, arg: 0u8 } } })
+        let _n3: u32 = on_net_c2s()
+        marrow.sim_clear_faults(sim)
+        sim_send_c2s(sim, pid, C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 1u32, body: .CloseScreen })
+        let _n4: u32 = on_net_c2s()
+        assert sim_count_item(sim, pid, dirt_h) == 64i64
+
+        // 4. Faulted refund on close/reopen queues in pending_returns and drains on the next tick.
+        assert on_block_interact()
+        sim_send_c2s(sim, pid, C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 1u32, body: .PlayerSlot { slot: 14u16, click: WireSlotClick { kind: 0u8, arg: 0u8 } } })
+        let _n5: u32 = on_net_c2s()
+        assert sim_count_item(sim, pid, dirt_h) == 0i64
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig {
+            mask: marrow.SIM_FAULT_SET_PLAYER_SLOT | marrow.SIM_FAULT_DROP_ITEM,
+            skip: 0u16,
+            count: marrow.SIM_FAULT_COUNT_ALL,
+        })
+        assert on_block_interact() // reopen while both set_player_slot and drop_item fail
+        marrow.sim_clear_faults(sim)
+        let _t1: u64 = on_server_tick()
+        assert sim_count_item(sim, pid, dirt_h) == 64i64
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.frame += 10u64 })
+
+        // 5. Mid-swap failure on hotbar swap (slot 0 <-> slot 9) never dupes and recovers on next tick.
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, ItemStack.to_handle(ItemStack.new(iron_h, 0u32, 10i64)))
+        assert marrow.WorldWrite.set_player_slot(pid, 9u16, ItemStack.to_handle(ItemStack.new(cobble_h, 0u32, 20i64)))
+        // Allow step 1 (clear slot 9) to succeed, then fail all remaining writes and drops.
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig {
+            mask: marrow.SIM_FAULT_SET_PLAYER_SLOT | marrow.SIM_FAULT_DROP_ITEM,
+            skip: 1u16,
+            count: marrow.SIM_FAULT_COUNT_ALL,
+        })
+        sim_send_c2s(sim, pid, C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 1u32, body: .PlayerSlot { slot: 9u16, click: WireSlotClick { kind: 5u8, arg: 0u8 } } })
+        let _n6: u32 = on_net_c2s()
+        assert sim_count_item(sim, pid, iron_h) <= 10i64
+        assert sim_count_item(sim, pid, cobble_h) <= 20i64
+        marrow.sim_clear_faults(sim)
+        let _t2: u64 = on_server_tick()
+        assert sim_count_item(sim, pid, iron_h) == 10i64
+        assert sim_count_item(sim, pid, cobble_h) == 20i64
+
+        // 6. Full 36-slot inventory overflow drops via WorldWrite.drop_item on close.
+        for i in 0u64..36u64 {
+            assert marrow.WorldWrite.set_player_slot(pid, i.to_u16(), ItemStack.to_handle(ItemStack.new(dirt_h, 0u32, 64i64)))
+        }
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, ItemStack.to_handle(ItemStack.new(cobble_h, 0u32, 26i64)))
+        // Advance past pending-slot echo guard since the test mutated slots directly.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.frame += 10u64 })
+        // RMB slot 19 (32 dirt onto cursor), LMB slot 0 (swap -> 26 cobble onto cursor), close.
+        sim_send_c2s(sim, pid, C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 2u32, body: .PlayerSlot { slot: 19u16, click: WireSlotClick { kind: 1u8, arg: 0u8 } } })
+        sim_send_c2s(sim, pid, C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 2u32, body: .PlayerSlot { slot: 0u16, click: WireSlotClick { kind: 0u8, arg: 0u8 } } })
+        sim_send_c2s(sim, pid, C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 2u32, body: .CloseScreen })
+        let _n7: u32 = on_net_c2s()
+        assert sim_count_item(sim, pid, cobble_h) == 26i64
+        assert sim_count_item(sim, pid, dirt_h) == 35i64 * 64i64
+
+        // 7. Faulted refund on player leave survives save + reload and drops on next tick.
+        for i in 0u64..36u64 {
+            assert marrow.WorldWrite.set_player_slot(pid, i.to_u16(), marrow.stack_handle_empty())
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.dropped_items.clear()
+            s.frame += 10u64
+        })
+        assert marrow.WorldWrite.set_player_slot(pid, 5u16, ItemStack.to_handle(ItemStack.new(iron_h, 0u32, 17i64)))
+        assert on_block_interact()
+        sim_send_c2s(sim, pid, C2sPacket { screen_id: SCREEN_LEVEL_EMITTER, screen_rev: 1u32, body: .PlayerSlot { slot: 5u16, click: WireSlotClick { kind: 0u8, arg: 0u8 } } })
+        let _n8: u32 = on_net_c2s()
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig {
+            mask: marrow.SIM_FAULT_SET_PLAYER_SLOT | marrow.SIM_FAULT_DROP_ITEM,
+            skip: 0u16,
+            count: marrow.SIM_FAULT_COUNT_ALL,
+        })
+        on_player_leave()
+        marrow.sim_clear_faults(sim)
+        assert on_world_save()
+        assert on_world_load()
+        let _t3: u64 = on_server_tick()
+        assert sim_count_item(sim, pid, iron_h) == 17i64
+
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
 }
