@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+Item conservation and packaging release for Minecraft `26.4.1`. Fixes all item-loss and duplication edge cases on unstackable/16-stack items, rejected slot writes, and overflow/break drops ([#2](https://github.com/MarrowMC/tomsstorage/pull/2)), and declares `include_c_tags: true` in `marrow.blood` so common `c:*` recipe tags bundle automatically without an extra CLI flag.
+
+### Item Conservation & Persistence
+
+#### Bug fixes
+
+- Recorded authoritative `max_stack` values (including per-`(hash, meta_id)` overrides for patched stacks) from `WorldRead.player_item_details` and `item_details_for`, preventing unstackable and 16-stack items from voiding when closing a screen ([#2](https://github.com/MarrowMC/tomsstorage/pull/2)).
+- Routed player-slot writes through debit-before-credit `TsWrite.set_player_slot` (including a 3-step hotbar swap) and required `component_intern` to succeed before emitting Blood-range `meta_id` stacks ([#2](https://github.com/MarrowMC/tomsstorage/pull/2)).
+- Queued uncommitted refunds and overflow drops in `TsWorld.pending_returns`, drained on server tick and shutdown, detached from departing player IDs on leave, and persisted in `TSAV` v1 behind `SAVE_FLAG_PENDING_RETURNS` (saves without pending returns stay byte-identical) ([#2](https://github.com/MarrowMC/tomsstorage/pull/2)).
+- Switched overflow and block-break drops to chunked `WorldWrite.drop_item` calls (at most 64 items per call) while keeping `drop_item_ex` for exact zero-velocity Open Crate spawning ([#2](https://github.com/MarrowMC/tomsstorage/pull/2)).
+- Rejected `META_ID_INVALID` stacks on slot clicks, swaps, drops, and hopper filter placement, and cleared stale `pending_slots` echo guards and per-key stack-size overrides on world load, join, and leave ([#2](https://github.com/MarrowMC/tomsstorage/pull/2)).
+
+### Packaging & Compatibility
+
+#### Improvements
+
+- Added `include_c_tags: true` to `marrow.blood` so `marrow fuse` bundles the `c:*` tags referenced by `toms_storage` recipes automatically.
+- Bumped the minimum Marrow SDK constraint to `^0.3.8` (verified on snapshot `40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`).
+
 ## 2026-12-25 v0.0.1
 
 ### Highlights

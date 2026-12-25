@@ -6,7 +6,7 @@ namespace tomsstorage
 // Not made by, endorsed by, or affiliated with the upstream author.
 
 /// Mod version string matching `marrow.blood`.
-pub const MOD_VERSION: str = "0.0.1"
+pub const MOD_VERSION: str = "0.0.2"
 
 /// Pinned upstream Tom's Simple Storage Mod version.
 pub const UPSTREAM_VERSION: str = "2.13.0"
