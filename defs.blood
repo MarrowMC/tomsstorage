@@ -1,18 +1,14 @@
 namespace tomsstorage
 
 // Declarative MCNT content registration for all 15 blocks, 22 items,
-// 1 creative tab, 1 keybind, and MSH2 per-facing compound voxel shapes.
-//
-// Note on GAP-05 (snap-f2ab81b0):
-// - `MarrowBlock` does not yet parse `TBL_STATE_PROP` / `MBSP`, so terminals use
-//   `STATE_FACING_6` (6-way) instead of `HORIZONTAL_FACING + pos(center/up/down)`
-//   (12-way), `basic_inventory_hopper` uses `STATE_ACTIVE` for its enabled bit,
-//   and cables render 6-way connection arms via `batch3d` (with core/plate MSH2
-//   shapes) until 6-way pipe boolean properties are wired in `MarrowBlock`.
-// - `TBL_KEYBIND` is registered here and awaits `mc264` `KeyMapping` wiring (GAP-03).
+// 1 creative tab, 1 keybind, 8 MBSP custom block-state properties,
+// BlockSound presets, MBLX pick-block extras, and MSH2 per-state voxel shapes.
 
 priv const MAP_COLOR_WOOD: u32 = 0x8F7748u32
 priv const MAP_COLOR_STONE: u32 = 0x707070u32
+
+/// Number of custom `TBL_STATE_PROP` definitions registered (`down,up,north,south,west,east,pos,enabled`).
+pub const STATE_PROP_COUNT: u32 = 8u32
 
 priv fn make_block_def(
     light: u8,
@@ -40,7 +36,7 @@ priv fn make_block_def(
     }
 }
 
-priv fn make_item_def(max_stack: u16, durability: u32, category: u8, tab_id: u32) -> content.ItemDef {
+priv fn make_item_def(max_stack: u16, durability: u32, category: u8, flags: u32, tab_id: u32) -> content.ItemDef {
     content.ItemDef {
         id_hash: 0u64,
         name_off: 0u32,
@@ -61,11 +57,27 @@ priv fn make_item_def(max_stack: u16, durability: u32, category: u8, tab_id: u32
         energy_cap: 0u64,
         nutrition: 0u16,
         saturation: 0.0f32,
-        flags: 0u32,
+        flags: flags,
         block_id: 0u32,
         model_id: 0u32,
         tab_id: tab_id,
     }
+}
+
+priv fn add_bool_prop(mut b: content.ContentPackBuilder, name: str, def_val: u16) -> u64 {
+    b.add_state_prop(RES_NS, name, "", content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_BOOL,
+        bit_width: 1u8,
+        value_count: 2u16,
+        min_val: 0i16,
+        default_val: def_val,
+    })
+    content.id_hash(RES_NS, name)
 }
 
 priv fn set_msh2_all(mut b: content.ContentPackBuilder, path: str, state_key: u16, boxes: [content.QuarterBox]) {
@@ -74,6 +86,9 @@ priv fn set_msh2_all(mut b: content.ContentPackBuilder, path: str, state_key: u1
     let _r: bool = b.set_block_shape_msh2_channel(RES_NS, path, state_key, content.MSH2_CH_RAYCAST, boxes)
 }
 
+/// Registers all 12 `(horizontal_facing, pos)` 6px slab shapes for terminals.
+/// `MarrowBlock.stateKeyFor` packs `HORIZONTAL_FACING` in bits `0..2` (`2..5`)
+/// and `pos` (`0=center, 1=up, 2=down`) in bits `3..4`.
 priv fn add_terminal_shapes(mut b: content.ContentPackBuilder, path: str) {
     let bd: [content.QuarterBox; 1] = [content.QuarterBox.from_pixels(0i16, 0i16, 0i16, 16i16, 6i16, 16i16)]
     let bu: [content.QuarterBox; 1] = [content.QuarterBox.from_pixels(0i16, 10i16, 0i16, 16i16, 16i16, 16i16)]
@@ -82,12 +97,18 @@ priv fn add_terminal_shapes(mut b: content.ContentPackBuilder, path: str) {
     let bw: [content.QuarterBox; 1] = [content.QuarterBox.from_pixels(0i16, 0i16, 0i16, 6i16, 16i16, 16i16)]
     let be: [content.QuarterBox; 1] = [content.QuarterBox.from_pixels(10i16, 0i16, 0i16, 16i16, 16i16, 16i16)]
     set_msh2_all(mut b, path, content.MSH2_STATE_DEFAULT, bn)
-    set_msh2_all(mut b, path, FACE_DOWN.to_u16(), bd)
-    set_msh2_all(mut b, path, FACE_UP.to_u16(), bu)
+    // pos = center (0 << 3)
     set_msh2_all(mut b, path, FACE_NORTH.to_u16(), bn)
     set_msh2_all(mut b, path, FACE_SOUTH.to_u16(), bs)
     set_msh2_all(mut b, path, FACE_WEST.to_u16(), bw)
     set_msh2_all(mut b, path, FACE_EAST.to_u16(), be)
+    // pos = up (1 << 3 = 8) and pos = down (2 << 3 = 16)
+    let hfaces: [u8; 4] = [FACE_NORTH, FACE_SOUTH, FACE_WEST, FACE_EAST]
+    for i in 0u64..4u64 {
+        let hf: u16 = hfaces[i].to_u16()
+        set_msh2_all(mut b, path, hf | 8u16, bu)
+        set_msh2_all(mut b, path, hf | 16u16, bd)
+    }
 }
 
 priv fn add_hopper_emitter_shapes(mut b: content.ContentPackBuilder, path: str) {
@@ -116,42 +137,94 @@ priv fn add_hopper_emitter_shapes(mut b: content.ContentPackBuilder, path: str) 
         content.QuarterBox.from_pixels(0i16, 3i16, 3i16, 10i16, 13i16, 13i16),
     ]
     set_msh2_all(mut b, path, content.MSH2_STATE_DEFAULT, bd)
-    set_msh2_all(mut b, path, FACE_DOWN.to_u16(), bd)
-    set_msh2_all(mut b, path, FACE_UP.to_u16(), bu)
-    set_msh2_all(mut b, path, FACE_NORTH.to_u16(), bn)
-    set_msh2_all(mut b, path, FACE_SOUTH.to_u16(), bs)
-    set_msh2_all(mut b, path, FACE_WEST.to_u16(), bw)
-    set_msh2_all(mut b, path, FACE_EAST.to_u16(), be)
+    // Both bit-3 values (powered/enabled = false/true).
+    for flag in 0u16..2u16 {
+        let off: u16 = flag << 3u16
+        set_msh2_all(mut b, path, FACE_DOWN.to_u16() | off, bd)
+        set_msh2_all(mut b, path, FACE_UP.to_u16() | off, bu)
+        set_msh2_all(mut b, path, FACE_NORTH.to_u16() | off, bn)
+        set_msh2_all(mut b, path, FACE_SOUTH.to_u16() | off, bs)
+        set_msh2_all(mut b, path, FACE_WEST.to_u16() | off, bw)
+        set_msh2_all(mut b, path, FACE_EAST.to_u16() | off, be)
+    }
 }
 
+priv fn cable_arm_box(face: u8) -> content.QuarterBox {
+    match face {
+        0u8 => content.QuarterBox.from_pixels(6i16, 0i16, 6i16, 10i16, 6i16, 10i16),
+        1u8 => content.QuarterBox.from_pixels(6i16, 10i16, 6i16, 10i16, 16i16, 10i16),
+        2u8 => content.QuarterBox.from_pixels(6i16, 6i16, 0i16, 10i16, 10i16, 6i16),
+        3u8 => content.QuarterBox.from_pixels(6i16, 6i16, 10i16, 10i16, 10i16, 16i16),
+        4u8 => content.QuarterBox.from_pixels(0i16, 6i16, 6i16, 6i16, 10i16, 10i16),
+        _ => content.QuarterBox.from_pixels(10i16, 6i16, 6i16, 16i16, 10i16, 10i16),
+    }
+}
+
+/// Registers all 64 6-way connection-mask `MSH2` shapes for `inventory_cable`.
+priv fn add_cable_shapes(mut b: content.ContentPackBuilder, path: str) {
+    let core: content.QuarterBox = content.QuarterBox.from_pixels(6i16, 6i16, 6i16, 10i16, 10i16, 10i16)
+    let boxes: Vec<content.QuarterBox> = Vec.with_capacity<content.QuarterBox>(7u64)
+    for mask in 0u16..64u16 {
+        boxes.clear()
+        boxes.push(core)
+        for f in 0u8..6u8 {
+            if (mask & (1u16 << f.to_u16())) != 0u16 {
+                boxes.push(cable_arm_box(f))
+            }
+        }
+        set_msh2_all(mut b, path, mask, boxes.view_of())
+        if mask == 0u16 {
+            set_msh2_all(mut b, path, content.MSH2_STATE_DEFAULT, boxes.view_of())
+        }
+    }
+}
+
+/// Registers all `6 * 64 = 384` `(facing, conn_mask)` `MSH2` shapes for `inventory_cable_connector`.
+/// `stateKey = facing | (conn_mask << 3)` (max `509 <= MSH2_MAX_STATE_KEY`).
 priv fn add_cable_connector_shapes(mut b: content.ContentPackBuilder, path: str) {
     let core: content.QuarterBox = content.QuarterBox.from_pixels(6i16, 6i16, 6i16, 10i16, 10i16, 10i16)
     let p_n0: content.QuarterBox = content.QuarterBox.from_pixels(0i16, 0i16, 0i16, 16i16, 16i16, 2i16)
     let p_n1: content.QuarterBox = content.QuarterBox.from_pixels(3i16, 3i16, 2i16, 13i16, 13i16, 4i16)
     let p_n2: content.QuarterBox = content.QuarterBox.from_pixels(5i16, 5i16, 4i16, 11i16, 11i16, 6i16)
-    let faces: [u8; 6] = [FACE_DOWN, FACE_UP, FACE_NORTH, FACE_SOUTH, FACE_WEST, FACE_EAST]
-    for i in 0u64..6u64 {
-        let f: u8 = faces[i]
-        let boxes: [content.QuarterBox; 4] = [
-            core,
-            content.quarter_box_rotate_facing(p_n0, FACE_NORTH, f),
-            content.quarter_box_rotate_facing(p_n1, FACE_NORTH, f),
-            content.quarter_box_rotate_facing(p_n2, FACE_NORTH, f),
-        ]
-        set_msh2_all(mut b, path, f.to_u16(), boxes)
-        if f == FACE_NORTH {
-            set_msh2_all(mut b, path, content.MSH2_STATE_DEFAULT, boxes)
+    let boxes: Vec<content.QuarterBox> = Vec.with_capacity<content.QuarterBox>(10u64)
+    for f in 0u8..6u8 {
+        let r0: content.QuarterBox = content.quarter_box_rotate_facing(p_n0, FACE_NORTH, f)
+        let r1: content.QuarterBox = content.quarter_box_rotate_facing(p_n1, FACE_NORTH, f)
+        let r2: content.QuarterBox = content.quarter_box_rotate_facing(p_n2, FACE_NORTH, f)
+        for mask in 0u16..64u16 {
+            boxes.clear()
+            boxes.push(core)
+            boxes.push(r0)
+            boxes.push(r1)
+            boxes.push(r2)
+            for d in 0u8..6u8 {
+                if d != f && (mask & (1u16 << d.to_u16())) != 0u16 {
+                    boxes.push(cable_arm_box(d))
+                }
+            }
+            let sk: u16 = f.to_u16() | (mask << 3u16)
+            set_msh2_all(mut b, path, sk, boxes.view_of())
+            if f == FACE_NORTH && mask == 0u16 {
+                set_msh2_all(mut b, path, content.MSH2_STATE_DEFAULT, boxes.view_of())
+            }
         }
     }
 }
 
-priv fn add_block_in_tab(mut b: content.ContentPackBuilder, path: str, def: content.BlockDef) {
+priv fn add_block_in_tab(
+    mut b: content.ContentPackBuilder,
+    path: str,
+    def: content.BlockDef,
+    sound: content.BlockSound,
+) {
     b.add_block(RES_NS, path, def)
-    let idef: content.ItemDef = make_item_def(64u16, 0u32, content.ITEM_BLOCK_ITEM, content.CREATIVE_TAB_UNASSIGNED)
+    let _s: bool = b.set_block_sound(RES_NS, path, sound)
+    let idef: content.ItemDef = make_item_def(64u16, 0u32, content.ITEM_BLOCK_ITEM, 0u32, content.CREATIVE_TAB_UNASSIGNED)
     b.add_item_in_tab(RES_NS, path, idef, RES_NS, TAB_PATH)
 }
 
-/// Registers all `toms_storage` blocks, items, creative tab, keybind, and voxel shapes.
+/// Registers all `toms_storage` blocks, items, creative tab, keybind, custom state properties,
+/// block sounds, extras, and voxel shapes.
 ///
 /// Automatically harvested by `marrow fuse --compile`.
 pub fn register_content(mut pack: content.ContentPackBuilder) {
@@ -167,121 +240,173 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
     }
     pack.add_creative_tab_with_icon(RES_NS, TAB_PATH, TAB_TITLE_KEY, tab_def, RES_NS, BLK_STORAGE_TERMINAL)
 
+    // MBSP custom block-state properties (exact upstream names and defaults).
+    let p_down: u64 = add_bool_prop(mut pack, "down", 0u16)
+    let p_up: u64 = add_bool_prop(mut pack, "up", 0u16)
+    let p_north: u64 = add_bool_prop(mut pack, "north", 0u16)
+    let p_south: u64 = add_bool_prop(mut pack, "south", 0u16)
+    let p_west: u64 = add_bool_prop(mut pack, "west", 0u16)
+    let p_east: u64 = add_bool_prop(mut pack, "east", 0u16)
+    let pipe_props: [u64; 6] = [p_down, p_up, p_north, p_south, p_west, p_east]
+
+    pack.add_state_prop(RES_NS, "pos", "center,up,down", content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_ENUM,
+        bit_width: 2u8,
+        value_count: 3u16,
+        min_val: 0i16,
+        default_val: 0u16,
+    })
+    let term_props: [u64; 1] = [content.id_hash(RES_NS, "pos")]
+
+    let p_enabled: u64 = add_bool_prop(mut pack, "enabled", 1u16)
+    let hopper_props: [u64; 1] = [p_enabled]
+
     let wood_solid: u32 = content.BLK_OPAQUE
     let wood_sub: u32 = content.BLK_SUB_BOX_SHAPE
 
-    // 1. inventory_connector
+    // 1. inventory_connector (attack-interact for configurator highlight, comparator)
     add_block_in_tab(mut pack, BLK_CONNECTOR,
-        make_block_def(0u8, content.TOOL_AXE, content.RENDER_SOLID, wood_solid, 0u16, MAP_COLOR_WOOD))
+        make_block_def(0u8, content.TOOL_AXE, content.RENDER_SOLID,
+            wood_solid | content.BLK_ATTACK_INTERACT | content.BLK_HAS_COMPARATOR, 0u16, MAP_COLOR_WOOD),
+        .Wood)
 
-    // 2. storage_terminal (light 6, face-attached, waterloggable)
+    // 2. storage_terminal (light 6, 12-way horizontal facing + pos=center/up/down, waterloggable)
     add_block_in_tab(mut pack, BLK_STORAGE_TERMINAL,
         make_block_def(6u8, content.TOOL_AXE, content.RENDER_SOLID,
-            wood_sub | content.BLK_FACE_CLICKED | content.BLK_WATERLOGGABLE,
-            content.STATE_FACING_6 | content.STATE_WATERLOGGED, MAP_COLOR_WOOD))
+            wood_sub | content.BLK_WATERLOGGABLE,
+            content.STATE_FACING | content.STATE_WATERLOGGED, MAP_COLOR_WOOD),
+        .Wood)
+    let _ = pack.set_block_state_props(RES_NS, BLK_STORAGE_TERMINAL, term_props)
     add_terminal_shapes(mut pack, BLK_STORAGE_TERMINAL)
 
-    // 3. crafting_terminal (light 6, face-attached, waterloggable)
+    // 3. crafting_terminal (light 6, 12-way horizontal facing + pos=center/up/down, waterloggable)
     add_block_in_tab(mut pack, BLK_CRAFTING_TERMINAL,
         make_block_def(6u8, content.TOOL_AXE, content.RENDER_SOLID,
-            wood_sub | content.BLK_FACE_CLICKED | content.BLK_WATERLOGGABLE,
-            content.STATE_FACING_6 | content.STATE_WATERLOGGED, MAP_COLOR_WOOD))
+            wood_sub | content.BLK_WATERLOGGABLE,
+            content.STATE_FACING | content.STATE_WATERLOGGED, MAP_COLOR_WOOD),
+        .Wood)
+    let _ = pack.set_block_state_props(RES_NS, BLK_CRAFTING_TERMINAL, term_props)
     add_terminal_shapes(mut pack, BLK_CRAFTING_TERMINAL)
 
     // 4. open_crate (faces toward player: nearestLookingDirection.opposite)
     add_block_in_tab(mut pack, BLK_OPEN_CRATE,
         make_block_def(0u8, content.TOOL_AXE, content.RENDER_SOLID,
-            wood_solid, content.STATE_FACING_6, MAP_COLOR_WOOD))
+            wood_solid, content.STATE_FACING_6, MAP_COLOR_WOOD),
+        .Wood)
 
     // 5. trim (tickless, movable)
     add_block_in_tab(mut pack, BLK_TRIM,
         make_block_def(0u8, content.TOOL_AXE, content.RENDER_SOLID,
-            wood_solid | content.BLK_TICKLESS, 0u16, MAP_COLOR_WOOD))
+            wood_solid | content.BLK_TICKLESS, 0u16, MAP_COLOR_WOOD),
+        .Wood)
 
-    // 6. painted_trim (hidden from creative tab, matching upstream blockWithItemNoTab)
+    // 6. painted_trim (hidden from creative tab; pick-block returns `trim` via MBLX)
     pack.add_block(RES_NS, BLK_PAINTED_TRIM,
         make_block_def(0u8, content.TOOL_AXE, content.RENDER_SOLID,
             wood_solid, 0u16, MAP_COLOR_WOOD))
+    let _ = pack.set_block_sound(RES_NS, BLK_PAINTED_TRIM, .Wood)
+    let pt_ex: content.BlockExtras = content.block_extras_default()
+    pt_ex.clone_item_hash = ts_hash(BLK_TRIM)
+    let _ = pack.set_block_extras(RES_NS, BLK_PAINTED_TRIM, pt_ex)
     pack.add_item(RES_NS, BLK_PAINTED_TRIM,
-        make_item_def(64u16, 0u32, content.ITEM_BLOCK_ITEM, content.CREATIVE_TAB_HIDDEN))
+        make_item_def(64u16, 0u32, content.ITEM_BLOCK_ITEM, 0u32, content.CREATIVE_TAB_HIDDEN))
 
-    // 7. level_emitter (emits redstone, cutout torch, 6-way facing + powered; flipped outward on place)
+    // 7. level_emitter (emits sided redstone, cutout torch, 6-way outward facing + powered)
     add_block_in_tab(mut pack, BLK_LEVEL_EMITTER,
         make_block_def(0u8, content.TOOL_AXE, content.RENDER_CUTOUT,
-            wood_sub | content.BLK_EMITS_REDSTONE | content.BLK_FACE_CLICKED,
-            content.STATE_FACING_6 | content.STATE_POWERED, MAP_COLOR_WOOD))
+            wood_sub | content.BLK_EMITS_REDSTONE | content.BLK_FACE_CLICKED_OUTWARD,
+            content.STATE_FACING_6 | content.STATE_POWERED, MAP_COLOR_WOOD),
+        .Wood)
     add_hopper_emitter_shapes(mut pack, BLK_LEVEL_EMITTER)
 
-    // 8. inventory_cable (4x4 core, dynamic 6-way arms rendered via batch3d, waterloggable)
+    // 8. inventory_cable (6-way MBSP bool props + 64 MSH2 shapes + waterloggable)
     add_block_in_tab(mut pack, BLK_CABLE,
         make_block_def(0u8, content.TOOL_AXE, content.RENDER_CUTOUT,
             wood_sub | content.BLK_WATERLOGGABLE,
-            content.STATE_WATERLOGGED, MAP_COLOR_WOOD))
-    let cable_core: [content.QuarterBox; 1] = [content.QuarterBox.from_pixels(6i16, 6i16, 6i16, 10i16, 10i16, 10i16)]
-    set_msh2_all(mut pack, BLK_CABLE, content.MSH2_STATE_DEFAULT, cable_core)
+            content.STATE_WATERLOGGED, MAP_COLOR_WOOD),
+        .Wood)
+    let _ = pack.set_block_state_props(RES_NS, BLK_CABLE, pipe_props)
+    add_cable_shapes(mut pack, BLK_CABLE)
 
-    // 9. inventory_cable_framed (full-cube frame, non-occluding, paintable)
+    // 9. inventory_cable_framed (full-cube frame, non-occluding, 6-way MBSP bool props, paintable)
     add_block_in_tab(mut pack, BLK_CABLE_FRAMED,
         make_block_def(0u8, content.TOOL_AXE, content.RENDER_CUTOUT,
-            0u32, 0u16, MAP_COLOR_WOOD))
+            0u32, 0u16, MAP_COLOR_WOOD),
+        .Wood)
+    let _ = pack.set_block_state_props(RES_NS, BLK_CABLE_FRAMED, pipe_props)
 
-    // 10. basic_inventory_hopper (face-attached, 6-way facing + active flag for enabled)
+    // 10. basic_inventory_hopper (face-attached, 6-way facing + MBSP `enabled`)
     add_block_in_tab(mut pack, BLK_BASIC_HOPPER,
         make_block_def(0u8, content.TOOL_AXE, content.RENDER_SOLID,
             wood_sub | content.BLK_FACE_CLICKED,
-            content.STATE_FACING_6 | content.STATE_ACTIVE, MAP_COLOR_WOOD))
+            content.STATE_FACING_6, MAP_COLOR_WOOD),
+        .Wood)
+    let _ = pack.set_block_state_props(RES_NS, BLK_BASIC_HOPPER, hopper_props)
     add_hopper_emitter_shapes(mut pack, BLK_BASIC_HOPPER)
 
     // 11. inventory_interface
     add_block_in_tab(mut pack, BLK_INTERFACE,
         make_block_def(0u8, content.TOOL_AXE, content.RENDER_SOLID,
-            wood_solid, 0u16, MAP_COLOR_WOOD))
+            wood_solid | content.BLK_HAS_COMPARATOR, 0u16, MAP_COLOR_WOOD),
+        .Wood)
 
-    // 12. filing_cabinet (stone, horizontal facing, pickaxe)
+    // 12. filing_cabinet (stone, horizontal facing, pickaxe, comparator)
     add_block_in_tab(mut pack, BLK_FILING_CABINET,
         make_block_def(0u8, content.TOOL_PICKAXE, content.RENDER_SOLID,
-            wood_solid, content.STATE_FACING, MAP_COLOR_STONE))
+            wood_solid | content.BLK_HAS_COMPARATOR, content.STATE_FACING, MAP_COLOR_STONE),
+        .Stone)
 
-    // 13. inventory_cable_connector (face-attached, 6-way facing, stepped plate + core)
+    // 13. inventory_cable_connector (face-attached, 6-way facing + 6-way MBSP bool props + 384 MSH2 shapes)
     add_block_in_tab(mut pack, BLK_CABLE_CONNECTOR,
         make_block_def(0u8, content.TOOL_AXE, content.RENDER_CUTOUT,
             wood_sub | content.BLK_FACE_CLICKED,
-            content.STATE_FACING_6, MAP_COLOR_WOOD))
+            content.STATE_FACING_6, MAP_COLOR_WOOD),
+        .Wood)
+    let _ = pack.set_block_state_props(RES_NS, BLK_CABLE_CONNECTOR, pipe_props)
     add_cable_connector_shapes(mut pack, BLK_CABLE_CONNECTOR)
 
-    // 14. inventory_cable_connector_framed (full-cube shape, non-occluding, face-attached, paintable)
+    // 14. inventory_cable_connector_framed (full-cube shape, non-occluding, 6-way facing + 6-way MBSP, paintable)
     add_block_in_tab(mut pack, BLK_CABLE_CONNECTOR_FRAMED,
         make_block_def(0u8, content.TOOL_AXE, content.RENDER_CUTOUT,
             content.BLK_FACE_CLICKED,
-            content.STATE_FACING_6, MAP_COLOR_WOOD))
+            content.STATE_FACING_6, MAP_COLOR_WOOD),
+        .Wood)
+    let _ = pack.set_block_state_props(RES_NS, BLK_CABLE_CONNECTOR_FRAMED, pipe_props)
 
     // 15. inventory_proxy (face-attached, 6-way facing, paintable)
     add_block_in_tab(mut pack, BLK_PROXY,
         make_block_def(0u8, content.TOOL_AXE, content.RENDER_SOLID,
-            wood_solid | content.BLK_FACE_CLICKED,
-            content.STATE_FACING_6, MAP_COLOR_WOOD))
+            wood_solid | content.BLK_FACE_CLICKED | content.BLK_HAS_COMPARATOR, content.STATE_FACING_6, MAP_COLOR_WOOD),
+        .Wood)
 
     // 7 standalone items (exact upstream creative tab order)
     pack.add_item_in_tab(RES_NS, ITM_PAINT_KIT,
-        make_item_def(1u16, PAINT_KIT_DURABILITY, content.ITEM_PLAIN, content.CREATIVE_TAB_UNASSIGNED),
+        make_item_def(1u16, PAINT_KIT_DURABILITY, content.ITEM_PLAIN, 0u32, content.CREATIVE_TAB_UNASSIGNED),
         RES_NS, TAB_PATH)
     pack.add_item_in_tab(RES_NS, ITM_WIRELESS_TERMINAL,
-        make_item_def(1u16, 0u32, content.ITEM_PLAIN, content.CREATIVE_TAB_UNASSIGNED),
+        make_item_def(1u16, 0u32, content.ITEM_PLAIN, 0u32, content.CREATIVE_TAB_UNASSIGNED),
         RES_NS, TAB_PATH)
     pack.add_item_in_tab(RES_NS, ITM_ADV_WIRELESS_TERMINAL,
-        make_item_def(1u16, 0u32, content.ITEM_PLAIN, content.CREATIVE_TAB_UNASSIGNED),
+        make_item_def(1u16, 0u32, content.ITEM_PLAIN, 0u32, content.CREATIVE_TAB_UNASSIGNED),
         RES_NS, TAB_PATH)
     pack.add_item_in_tab(RES_NS, ITM_ITEM_FILTER,
-        make_item_def(1u16, 0u32, content.ITEM_PLAIN, content.CREATIVE_TAB_UNASSIGNED),
+        make_item_def(1u16, 0u32, content.ITEM_PLAIN, 0u32, content.CREATIVE_TAB_UNASSIGNED),
         RES_NS, TAB_PATH)
     pack.add_item_in_tab(RES_NS, ITM_POLY_FILTER,
-        make_item_def(1u16, 0u32, content.ITEM_PLAIN, content.CREATIVE_TAB_UNASSIGNED),
+        make_item_def(1u16, 0u32, content.ITEM_PLAIN, 0u32, content.CREATIVE_TAB_UNASSIGNED),
         RES_NS, TAB_PATH)
     pack.add_item_in_tab(RES_NS, ITM_TAG_FILTER,
-        make_item_def(1u16, 0u32, content.ITEM_PLAIN, content.CREATIVE_TAB_UNASSIGNED),
+        make_item_def(1u16, 0u32, content.ITEM_PLAIN, 0u32, content.CREATIVE_TAB_UNASSIGNED),
         RES_NS, TAB_PATH)
     pack.add_item_in_tab(RES_NS, ITM_CONFIGURATOR,
-        make_item_def(1u16, 0u32, content.ITEM_PLAIN, content.CREATIVE_TAB_UNASSIGNED),
+        make_item_def(1u16, 0u32, content.ITEM_PLAIN,
+            content.ITEM_USE_FIRST | content.ITEM_NO_CREATIVE_BREAK,
+            content.CREATIVE_TAB_UNASSIGNED),
         RES_NS, TAB_PATH)
 
     // Keybind: key.toms_storage.open_terminal (default B, gameplay, in-game)

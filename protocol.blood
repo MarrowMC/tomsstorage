@@ -508,3 +508,79 @@ pub fn RateLimiter.allow(mut rl: RateLimiter, player_id: u32, now_tick: u64) -> 
     rl.counts.insert(player_id, cur + 1u32)
     true
 }
+
+/// S2C opcode: set or clear (empty `state_name`) a painted block mimic at `pos`.
+pub const OP_S2C_MIMIC: u8 = 2u8
+/// S2C opcode: clear all painted block mimics owned by `tomsstorage`.
+pub const OP_S2C_MIMIC_CLEAR: u8 = 3u8
+
+/// Decoded S2C message.
+pub enum S2cMsg {
+    /// Transient toast text (legacy/fallback).
+    Toast { pub text: str }
+    /// Set (`state_name != ""`) or clear (`state_name == ""`) a block mimic.
+    Mimic { pub pos: Pos3, pub state_name: str }
+    /// Clear all block mimics.
+    MimicClear
+}
+
+/// Encodes an `OP_S2C_MIMIC` packet.
+pub fn encode_s2c_mimic(pos: Pos3, state_name: str) -> Vec<u8> {
+    let s: str = truncate_utf8(state_name, 256u64)
+    let sb: [u8] = s
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(22u64 + sb.len())
+    b.push_u16_le(PROTO_MAGIC)
+    b.push_byte(PROTO_VERSION)
+    b.push_byte(OP_S2C_MIMIC)
+    let tmp: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut tmp, 0u64, pos.dim)
+    wire.put_i32_le(mut tmp, 4u64, pos.x)
+    wire.put_i32_le(mut tmp, 8u64, pos.y)
+    wire.put_i32_le(mut tmp, 12u64, pos.z)
+    b.push_bytes(tmp)
+    b.push_u16_le(sb.len().to_u16())
+    b.push_bytes(sb)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes an `OP_S2C_MIMIC_CLEAR` packet.
+pub fn encode_s2c_mimic_clear() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u16_le(PROTO_MAGIC)
+    b.push_byte(PROTO_VERSION)
+    b.push_byte(OP_S2C_MIMIC_CLEAR)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes any `S2cMsg` fail-closed.
+pub fn decode_s2c(raw: [u8]) -> Option<S2cMsg> {
+    if raw.len() < 4u64 || raw.len() > 300u64 { return .None }
+    if wire.get_u16_le(raw, 0u64) != PROTO_MAGIC || raw[2u64] != PROTO_VERSION { return .None }
+    let op: u8 = raw[3u64]
+    if op == OP_S2C_TOAST {
+        match decode_s2c_toast(raw) {
+            .Some(t) => .Some(.Toast { text: move t }),
+            .None => .None,
+        }
+    } else if op == OP_S2C_MIMIC {
+        if raw.len() < 22u64 { return .None }
+        let p: Pos3 = Pos3 {
+            dim: wire.get_i32_le(raw, 4u64),
+            x: wire.get_i32_le(raw, 8u64),
+            y: wire.get_i32_le(raw, 12u64),
+            z: wire.get_i32_le(raw, 16u64),
+        }
+        let slen: u64 = wire.get_u16_le(raw, 20u64).to_u64()
+        if slen > 256u64 || raw.len() != 22u64 + slen { return .None }
+        try {
+            let s: str = std.text.from_utf8_slice(raw[22u64..raw.len()])?
+            .Some(.Mimic { pos: p, state_name: move s })
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+    } else if op == OP_S2C_MIMIC_CLEAR {
+        if raw.len() == 4u64 { .Some(.MimicClear) } else { .None }
+    } else {
+        .None
+    }
+}

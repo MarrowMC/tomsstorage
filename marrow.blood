@@ -5,8 +5,16 @@ Mod {
     name: "Tom's Simple Storage (Unofficial Marrow Port)"
     version: "0.0.1"
     side: .Both
-    sdk: "^0.3.6"
+    sdk: "^0.3.7"
     mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["MarrowMC", "tom5454 (upstream)"]
+    description: "Simple vanilla-style storage networks with terminals, crafting, cables, filters, hoppers, and wireless access. Unofficial Marrow port of Tom's Simple Storage Mod 2.13.0."
+    icon: "assets/toms_storage/icon.png"
+    repo: "https://github.com/MarrowMC/tomsstorage"
+    homepage: "https://github.com/MarrowMC/tomsstorage"
+    issues: "https://github.com/MarrowMC/tomsstorage/issues"
+    namespaces: ["toms_storage"]
     caps: [.Machine, .Render, .WorldRead, .WorldWrite, .Hud, .Input, .Assets, .Net]
     hooks: [
         .Init,
@@ -15,12 +23,15 @@ Mod {
         .ServerTick,
         .Hud2d,
         .Input,
+        .ItemTooltip,
+        .PlayerJoin,
         .PlayerLeave,
         .NetC2s,
         .NetS2c,
         .BlockPlace,
         .BlockBreak,
         .BlockInteract,
+        .BlockAttack,
         .ChunkLoad,
         .ChunkUnload,
         .WorldLoad,
@@ -28,6 +39,7 @@ Mod {
         .WorldRenderInstanced,
         .ItemAction,
         .ConfigReload,
+        .PortIo,
     ]
     deps: []
 }

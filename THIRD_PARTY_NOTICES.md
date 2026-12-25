@@ -39,8 +39,9 @@ Copied from `NeoForge/src/platform-shared/resources/` and `NeoForge/src/main/res
 ## Adaptations for Standalone Minecraft `26.4.1` and Marrow
 
 - `assets/toms_storage/models/block/level_emitter_template.json`: Removed NeoForge-only `"render_type": "cutout"` field (declared via `content.RENDER_CUTOUT` in `defs.blood`).
-- `assets/toms_storage/blockstates/{storage_terminal,crafting_terminal}.json`: Mapped to 6-way `facing` with `0/90/180/270` rotations while `TBL_STATE_PROP` (`pos=center|up|down`) is pending in Marrow core (`GAP-05`).
-- `assets/toms_storage/blockstates/{inventory_cable,inventory_cable_framed,inventory_cable_connector,inventory_cable_connector_framed}.json`: Mapped to base/frame/6-way connector plate while dynamic 6-way cable arms render via Marrow `batch3d` (pending `GAP-05` for 6-way boolean `BlockState` properties).
+- `assets/toms_storage/blockstates/{storage_terminal,crafting_terminal}.json`: Restored upstream 12-way `facing` + `pos=center|up|down` variants with rotations normalized to `0/90/180/270`.
+- `assets/toms_storage/blockstates/{inventory_cable,inventory_cable_framed,inventory_cable_connector,inventory_cable_connector_framed}.json`: Restored upstream 6-way multipart blockstates with rotations normalized to `0/90/180/270` and boolean `when` values quoted as strings for strict `26.4.1` JSON parsing.
+- `assets/toms_storage/items/{painted_trim,inventory_cable_framed,inventory_cable_connector_framed,inventory_proxy}.json`: Set model `type` to `marrow:retextured` so painted block items render their `marrow:mimic` block model while unpainted items keep the upstream base model.
 - `data/toms_storage/loot_table/blocks/{painted_trim,inventory_cable_framed,inventory_cable_connector_framed,inventory_proxy}.json`: Removed `minecraft:copy_components` referencing unregistered `toms_storage:paint_state`; painted drops are emitted atomically in `on_block_break` using `Core.suppress_vanilla_drops()` and `MCP1` `meta_id`.
 - `data/toms_storage/recipe/inventory_cable_connector_framed_clean.json`: Fixed upstream typo that referenced `toms_storage:inventory_cable_connector` instead of `toms_storage:inventory_cable_connector_framed`.
 - `data/toms_storage/advancement/*.json`: Normalized bare item IDs (such as `"chest"`) to explicit `"minecraft:*"` IDs.

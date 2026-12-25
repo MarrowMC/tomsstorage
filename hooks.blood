@@ -6,7 +6,7 @@ namespace tomsstorage
 // guard, and JEI `[+]` recipe transfer integration.
 
 priv const MAX_CLOT_BYTES: u64 = 8u64 * 1024u64 * 1024u64
-priv const PORTBUS_ITEM_CAP: i64 = 64i64
+priv const PORTBUS_ITEM_CAP: i64 = 32768i64
 priv const PENDING_SLOT_TTL_TICKS: u64 = 4u64
 
 /// Pending `set_player_slot` write guarded against stale host-mirror echoes.
@@ -53,8 +53,18 @@ pub struct TsLiveState {
     pub last_block_change_seq: u64
     /// True when `components` must be re-pushed to the host after `on_world_load`.
     pub need_reintern_components: bool
-    /// True when loaded `LevelEmitter` redstone signals must be re-published after `on_world_load`.
+    /// True when loaded `LevelEmitter` redstone signals, cable states, and comparators must be re-published after `on_world_load`.
     pub need_resync_redstone: bool
+    /// True when the client thread must clear and re-apply all painted-block `Gpu.set_block_mimic` overrides.
+    pub need_resync_mimics: bool
+    /// Queued client-side `(pos, state_name)` mimic updates (`""` clears).
+    pub pending_mimics: Vec<(Pos3, str)>
+    /// Last emitted comparator signal per block position (avoids redundant `comparator_set` calls).
+    pub last_comparator: Map<Pos3, u8>
+    /// Positions undergoing an internal `trim <-> painted_trim` `set_block` swap (ignore self-echo break/place).
+    pub pending_trim_swaps: Set<Pos3>
+    /// Positions whose `MBSP` cable state (or non-player terminal `pos`) awaits the chunk mirror on next tick.
+    pub pending_state_sync: Vec<Pos3>
     /// Last server tick observed.
     pub last_server_tick: u64
     /// Last client tick observed.
@@ -83,6 +93,11 @@ priv fn new_live_box() -> TsStateBox {
             last_block_change_seq: 0u64,
             need_reintern_components: false,
             need_resync_redstone: false,
+            need_resync_mimics: false,
+            pending_mimics: Vec.new<(Pos3, str)>(),
+            last_comparator: Map.new<Pos3, u8>(),
+            pending_trim_swaps: Set.new<Pos3>(),
+            pending_state_sync: Vec.new<Pos3>(),
             last_server_tick: 0u64,
             last_client_tick: 0u64,
         }),
@@ -109,11 +124,14 @@ pub layer LiveTsRead(_tag: u8): TsRead needs { marrow.WorldRead } {
     fn sees_sky(pos: Pos3) -> bool {
         marrow.WorldRead.sees_sky(pos.dim, pos.x, pos.y, pos.z)
     }
-    fn beacon_level_override(_pos: Pos3) -> i32 {
-        -1i32
+    fn beacon_level_override(pos: Pos3) -> i32 {
+        marrow.WorldRead.beacon_level(pos.dim, pos.x, pos.y, pos.z)
     }
     fn redstone_at(pos: Pos3) -> u8 {
         marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z)
+    }
+    fn vanilla_port_info(pos: Pos3, face: u8) -> Option<marrow.PortInfo> {
+        marrow.WorldRead.port_info(pos.dim, pos.x, pos.y, pos.z, face)
     }
     fn vanilla_slot(pos: Pos3, face: u8, slot: u16) -> ItemStack {
         let sh: marrow.StackHandle = marrow.WorldRead.port_slot_get(pos.dim, pos.x, pos.y, pos.z, face, slot)
@@ -123,6 +141,26 @@ pub layer LiveTsRead(_tag: u8): TsRead needs { marrow.WorldRead } {
         let f: u8 = if target_face < 6u8 { target_face } else { FACE_NORTH }
         let from: Pos3 = Pos3.step(target, f)
         marrow.WorldRead.port_query_neighbor(from.dim, from.x, from.y, from.z, face_opposite(f), marrow.PORT_DOMAIN_ITEM)
+    }
+    fn portbus_slots(target: Pos3, target_face: u8) -> Vec<marrow.PortSlotView> {
+        let out: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+        let page: [marrow.PortSlotView; 64] = [marrow.port_slot_view_empty(); 64]
+        let start: u32 = 0u32
+        while start < 512u32 {
+            let total: u32 = marrow.WorldRead.port_slots_query(
+                target.dim, target.x, target.y, target.z, target_face,
+                marrow.PORT_DOMAIN_ITEM, start, mut page,
+            )
+            if total <= start { break }
+            let rem: u32 = total - start
+            let got: u32 = if rem > 64u32 { 64u32 } else { rem }
+            for i in 0u64..got.to_u64() {
+                out.push(page[i])
+            }
+            start += got
+            if start >= total || got == 0u32 { break }
+        }
+        out
     }
     fn crate_entities(pos: Pos3) -> Vec<CrateEntityItem> {
         let out: Vec<CrateEntityItem> = Vec.new<CrateEntityItem>()
@@ -147,62 +185,62 @@ pub layer LiveTsRead(_tag: u8): TsRead needs { marrow.WorldRead } {
         out
     }
     fn vanilla_supports_meta() -> bool {
-        // GAP-01: Mc264Adapter.publishPortFace marks component-bearing items META_ID_INVALID
-        // and rtw_storage_transfer zeroes meta_id for raw xxh64 hashes on snap-f2ab81b0.
-        // Fail closed so enchanted/named/damaged/mod-component items are never stripped.
-        false
+        true
+    }
+    fn has_live_crafting() -> bool {
+        true
+    }
+    fn match_crafting(dim: i32, grid: [ItemStack; 9]) -> Option<CraftMatch> {
+        let gh: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+        for i in 0u64..9u64 {
+            if !ItemStack.is_empty(grid[i]) {
+                gh[i] = ItemStack.to_handle(grid[i])
+            }
+        }
+        let rh: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+        let out_h: marrow.StackHandle = marrow.match_crafting_3x3(dim, gh, mut rh)
+        let out_st: ItemStack = ItemStack.from_handle(out_h)
+        if ItemStack.is_empty(out_st) || !ItemKey.is_valid(out_st.key) {
+            return .None
+        }
+        let rems: [u64; 9] = [0u64; 9]
+        let rsts: [ItemStack; 9] = [ItemStack.empty(); 9]
+        for i in 0u64..9u64 {
+            let rs: ItemStack = ItemStack.from_handle(rh[i])
+            if !ItemStack.is_empty(rs) && ItemKey.is_valid(rs.key) {
+                rems[i] = rs.key.hash
+                rsts[i] = rs
+            }
+        }
+        .Some(CraftMatch {
+            recipe_idx: 0u32,
+            output: out_st,
+            remainders: rems,
+            rem_stacks: rsts,
+        })
     }
 }
 
 /// Live `TsWrite` layer delegating to `marrow.WorldRead` and `marrow.WorldWrite`.
 pub layer LiveTsWrite(_tag: u8): TsWrite needs { marrow.WorldRead, marrow.WorldWrite } {
     fn vanilla_insert(
-        pos: Pos3, face: u8, slot_count: u16, is_shulker: bool,
-        key: ItemKey, amount: i64, max_stack: i64, item_is_shulker: bool, simulate: bool,
+        pos: Pos3, face: u8, _slot_count: u16, is_shulker: bool,
+        key: ItemKey, amount: i64, _max_stack: i64, item_is_shulker: bool, simulate: bool,
     ) -> i64 {
-        if amount <= 0i64 || !ItemKey.is_valid(key) || key.meta_id != 0u32 { return 0i64 }
+        if amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
         if is_shulker && item_is_shulker { return 0i64 }
-        // Compute exact room respecting `max_stack` (guards against GAP-01 empty-slot cap=64).
-        let ms: i64 = if max_stack < 1i64 { 1i64 } else { max_stack }
-        let room: i64 = 0i64
-        for s in 0u16..slot_count {
-            if room >= amount { break }
-            let st: ItemStack = ItemStack.from_handle(marrow.WorldRead.port_slot_get(pos.dim, pos.x, pos.y, pos.z, face, s))
-            if ItemStack.is_empty(st) {
-                room += ms
-            } else if st.key == key && st.count < ms {
-                room += ms - st.count
-            }
-        }
-        let ask: i64 = if amount < room { amount } else { room }
-        if ask <= 0i64 { return 0i64 }
-        // For unstackable/16-stack items, cap a single call to `ms` so rtw_storage_transfer
-        // never packs > ms into one empty mirror slot.
-        let safe_ask: i64 = if ms < 64i64 && ask > ms { ms } else { ask }
-        let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
-            pos.dim, pos.x, pos.y, pos.z, face, resource.key_from_bits(key.hash), safe_ask, simulate,
+        let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+            pos.dim, pos.x, pos.y, pos.z, face, marrow.STORAGE_SLOT_ANY,
+            key.hash, key.meta_id, amount, 0u16, simulate,
         )
         if res.moved > 0i64 { res.moved } else { 0i64 }
     }
-    fn vanilla_extract(pos: Pos3, face: u8, slot_count: u16, key: ItemKey, max_amount: i64, keep_last: bool, simulate: bool) -> i64 {
-        if max_amount <= 0i64 || !ItemKey.is_valid(key) || key.meta_id != 0u32 { return 0i64 }
-        let ask: i64 = max_amount
-        if keep_last {
-            // GAP-01: storage_transfer has no slot index and drains the first matching slot first.
-            // Cap at (first_matching_slot.count - 1) so no slot is ever drained below 1.
-            let first_avail: i64 = 0i64
-            for s in 0u16..slot_count {
-                let st: ItemStack = ItemStack.from_handle(marrow.WorldRead.port_slot_get(pos.dim, pos.x, pos.y, pos.z, face, s))
-                if !ItemStack.is_empty(st) && st.key == key {
-                    first_avail = if st.count > 1i64 { st.count - 1i64 } else { 0i64 }
-                    break
-                }
-            }
-            if first_avail <= 0i64 { return 0i64 }
-            if ask > first_avail { ask = first_avail }
-        }
-        let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
-            pos.dim, pos.x, pos.y, pos.z, face, resource.key_from_bits(key.hash), -ask, simulate,
+    fn vanilla_extract(pos: Pos3, face: u8, _slot_count: u16, key: ItemKey, max_amount: i64, keep_last: bool, simulate: bool) -> i64 {
+        if max_amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
+        let keep: u16 = if keep_last { 1u16 } else { 0u16 }
+        let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+            pos.dim, pos.x, pos.y, pos.z, face, marrow.STORAGE_SLOT_ANY,
+            key.hash, key.meta_id, -max_amount, keep, simulate,
         )
         if res.moved < 0i64 { -res.moved } else { 0i64 }
     }
@@ -219,26 +257,39 @@ pub layer LiveTsWrite(_tag: u8): TsWrite needs { marrow.WorldRead, marrow.WorldW
         let take: i64 = if amount > 64i64 { 64i64 } else { amount }
         if simulate { return take }
         let p: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
-        let rs: resource.ResourceStack = resource.ResourceStack { key: ItemKey.to_drop_resource_key(key), amount: take }
-        let eid: ai.EntityId = marrow.WorldWrite.drop_item(pos.dim, p, rs)
-        if eid == ai.ENTITY_NULL { 0i64 } else { take }
+        let zero: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        let sh: marrow.StackHandle = ItemStack.to_handle(ItemStack { key: key, count: take })
+        if marrow.WorldWrite.drop_item_ex(pos.dim, p, zero, sh, -1i32) { take } else { 0i64 }
     }
     fn crate_extract(pos: Pos3, key: ItemKey, max_amount: i64, simulate: bool) -> i64 {
-        // GAP-10: no atomic partial ItemEntity split opcode; only take whole entities <= max_amount.
         if max_amount <= 0i64 || !ItemKey.is_valid(key) { return 0i64 }
         let ids: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
         let mn: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64() }
         let mx: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 1.0f64, y: pos.y.to_f64() + 1.0f64, z: pos.z.to_f64() + 1.0f64 }
         let n: u32 = marrow.WorldRead.entity_query_box(pos.dim, mn, mx, mut ids)
         let lim: u64 = if n.to_u64() > 64u64 { 64u64 } else { n.to_u64() }
+        let item_ent_h: u64 = mc_hash("item")
         let got: i64 = 0i64
         for i in 0u64..lim {
             if got >= max_amount { break }
             let eid: ai.EntityId = ids[i]
+            if marrow.WorldRead.entity_get(eid) is .Some(info) {
+                if (info.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 { continue }
+                if info.type_hash != 0u64 && info.type_hash != item_ent_h { continue }
+            }
             let st: ItemStack = ItemStack.from_handle(marrow.WorldRead.entity_item(eid, marrow.ENTITY_HAND_MAIN))
-            if !ItemStack.is_empty(st) && st.key == key && st.count <= max_amount - got {
-                if simulate || marrow.WorldWrite.entity_despawn(eid) {
-                    got += st.count
+            if !ItemStack.is_empty(st) && st.key == key {
+                let need: i64 = max_amount - got
+                let want: i64 = if st.count < need { st.count } else { need }
+                if want <= 0i64 { continue }
+                if simulate {
+                    got += want
+                } else {
+                    let wu: u32 = if want > 0x7FFF_FFFFi64 { 0x7FFF_FFFFu32 } else { want.to_u32() }
+                    let taken: ItemStack = ItemStack.from_handle(marrow.WorldWrite.entity_item_take(eid, wu))
+                    if !ItemStack.is_empty(taken) {
+                        got += taken.count
+                    }
                 }
             }
         }
@@ -247,11 +298,24 @@ pub layer LiveTsWrite(_tag: u8): TsWrite needs { marrow.WorldRead, marrow.WorldW
     fn drop_at(pos: Pos3, stack: ItemStack) {
         if ItemStack.is_empty(stack) || !ItemKey.is_valid(stack.key) { return }
         let p: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
-        let rs: resource.ResourceStack = resource.ResourceStack { key: ItemKey.to_drop_resource_key(stack.key), amount: stack.count }
-        let _ = marrow.WorldWrite.drop_item(pos.dim, p, rs)
+        let vel: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }
+        let _ = marrow.WorldWrite.drop_item_ex(pos.dim, p, vel, ItemStack.to_handle(stack), -1i32)
     }
-    fn set_redstone(pos: Pos3, power: u8) {
-        marrow.WorldWrite.redstone_set(pos.dim, pos.x, pos.y, pos.z, power)
+    fn set_redstone_sided(pos: Pos3, weak: [u8; 6], strong: [u8; 6]) {
+        marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, weak, strong)
+    }
+    fn spawn_emitter_dust(pos: Pos3, facing: u8) {
+        let step_p: Pos3 = Pos3.step(pos, facing)
+        let ox: f64 = (step_p.x - pos.x).to_f64() * 0.25f64
+        let oy: f64 = (step_p.y - pos.y).to_f64() * 0.25f64
+        let oz: f64 = (step_p.z - pos.z).to_f64() * 0.25f64
+        let p: marrow.Vec3d = marrow.Vec3d {
+            x: pos.x.to_f64() + 0.5f64 + ox,
+            y: pos.y.to_f64() + 0.5f64 + oy,
+            z: pos.z.to_f64() + 0.5f64 + oz,
+        }
+        let zero: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        let _ = marrow.WorldWrite.spawn_particle(pos.dim, mc_hash("dust"), p, zero, 0.0f32, 1u32, 0xFF0000FFu64, 0u32)
     }
     fn set_block_state_name(pos: Pos3, state_name: str) {
         if marrow.WorldRead.block_state_id(state_name) is .Some(sid) {
@@ -282,6 +346,46 @@ priv fn ensure_host_data(mut st: TsLiveState) needs { marrow.Core, marrow.Data }
             if prim.decode_hex_bytes(hb) is .Some(raw) {
                 let _ = TagIndex.load_mtag(mut st.world.tags, raw.view_of())
             }
+        }
+    }
+    if !st.world.tags.names_loaded {
+        let probe: [u8; 1] = [0u8; 1]
+        let kinds: [u8; 2] = [marrow.TAG_KIND_ITEM, marrow.TAG_KIND_BLOCK]
+        let got_any: bool = false
+        for ki in 0u64..2u64 {
+            let total: i64 = marrow.Data.tag_ids(kinds[ki], mut probe[0u64..0u64])
+            if total > 0i64 && total.to_u64() <= MAX_CLOT_BYTES {
+                let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+                let got: i64 = marrow.Data.tag_ids(kinds[ki], mut buf.view_of_mut())
+                if got == total {
+                    let added: u32 = TagIndex.load_tag_ids_lines(mut st.world.tags, buf.view_of())
+                    if added > 0u32 { got_any = true }
+                }
+            }
+        }
+        if got_any { st.world.tags.names_loaded = true }
+    }
+    if st.world.catalog.vcat_loaded && !st.world.catalog.mod_names_loaded {
+        st.world.catalog.mod_names_loaded = true
+        let seen: Set<str> = Set.new<str>()
+        let nbuf: [u8; 128] = [0u8; 128]
+        let n_items: u64 = st.world.catalog.items.len()
+        let pairs: Vec<(str, str)> = Vec.new<(str, str)>()
+        for i in 0u64..n_items {
+            let ns: str = st.world.catalog.items[i].ns.clone()
+            if ns.is_empty() || seen.contains(ns) { continue }
+            let _ = seen.insert(ns.clone())
+            let got: i64 = marrow.Core.mod_name_for_namespace(ns, mut nbuf)
+            if got > 0i64 && got.to_u64() <= 128u64 {
+                let nm: str = std.text.from_utf8_slice(nbuf[0u64..got.to_u64()]) ?? ""
+                if !nm.is_empty() {
+                    pairs.push((move ns, move nm))
+                }
+            }
+        }
+        for i in 0u64..pairs.len() {
+            let (ns, nm) = pairs[i]
+            ItemCatalog.set_mod_name(mut st.world.catalog, ns, nm)
         }
     }
     if !st.world.recipes.clot_loaded {
@@ -355,7 +459,8 @@ priv fn drop_stack_safe(st: TsLiveState, pos: Pos3, s: ItemStack) needs { marrow
         let _ = push_meta_to_host(st.world.components, s.key.meta_id)
     }
     let p: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
-    let _ = marrow.WorldWrite.drop_item(pos.dim, p, resource.ResourceStack { key: ItemKey.to_drop_resource_key(s.key), amount: s.count })
+    let vel: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }
+    let _ = marrow.WorldWrite.drop_item_ex(pos.dim, p, vel, ItemStack.to_handle(s), -1i32)
 }
 
 priv fn build_caller(pid: u32, tick: u64, seed: u64) -> CallerCtx needs { marrow.WorldRead } {
@@ -388,12 +493,9 @@ priv fn build_caller(pid: u32, tick: u64, seed: u64) -> CallerCtx needs { marrow
     }
 }
 
-priv fn send_toast(mut st: TsLiveState, pid: u32, msg: str) needs { marrow.Net } {
-    if msg.is_empty() { return }
-    st.ui.toast_text = msg.clone()
-    st.ui.toast_until_tick = st.last_client_tick + 60u64
-    let raw: Vec<u8> = encode_s2c_toast(msg)
-    let _ = marrow.Net.send_player(pid, marrow.channel_hash(CHAN_S2C), raw.view_of())
+priv fn send_toast(pid: u32, msg: str) needs { marrow.WorldWrite } {
+    if msg.is_empty() || pid == 0u32 { return }
+    let _ = marrow.WorldWrite.send_player_message(pid, marrow.MSG_KIND_ACTIONBAR, msg)
 }
 
 priv fn sync_active_screen_cfg(st: TsLiveState) needs { marrow.Save } {
@@ -520,7 +622,8 @@ priv fn sync_portbus_for_node(mut st: TsLiveState, pos: Pos3, kind: BlockKind, a
         for i in 0u64..st.owned_ports.len() {
             if st.owned_ports[i].pos == pos { return }
         }
-        if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_INSERT, PORTBUS_ITEM_CAP) {
+        if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, PORTBUS_ITEM_CAP) {
+            let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_FLAG_DYNAMIC)
             st.owned_ports.push(OwnedPort { pos: pos, face: FACE_NONE })
         }
     } else {
@@ -536,36 +639,6 @@ priv fn sync_portbus_for_node(mut st: TsLiveState, pos: Pos3, kind: BlockKind, a
     }
 }
 
-priv fn drain_owned_portbus_inputs(mut st: TsLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
-    // Reclaim any items pushed into our registered PortBus endpoints by other Marrow mods
-    // (LaserIO, RS2, Mekanism) and route them into the backing network/cabinet/crate.
-    for i in 0u64..st.owned_ports.len() {
-        let op: OwnedPort = st.owned_ports[i]
-        let from: Pos3 = Pos3.step(op.pos, FACE_NORTH)
-        let pv: marrow.PortView = marrow.WorldRead.port_query_neighbor(from.dim, from.x, from.y, from.z, FACE_SOUTH, marrow.PORT_DOMAIN_ITEM)
-        if !pv.present || pv.amount <= 0i64 || pv.resource_hash == 0u64 || pv.meta_id == META_ID_INVALID { continue }
-        let k: ItemKey = ItemKey { hash: pv.resource_hash, meta_id: pv.meta_id }
-        let (eps, _is_net, ok) = provide { LiveTsRead(0u8) } {
-            resolve_network_inventory(st.world, op.pos, op.pos, FACE_NONE)
-        }
-        if !ok || eps.is_empty() { continue }
-        let sim_rem: ItemStack = provide { LiveTsRead(0u8), LiveTsWrite(0u8) } {
-            push_to_endpoints(mut st.world, eps.view_of(), ItemStack { key: k, count: pv.amount }, true)
-        }
-        let fit: i64 = pv.amount - sim_rem.count
-        if fit <= 0i64 { continue }
-        let took: i64 = marrow.WorldWrite.port_extract(op.pos.dim, op.pos.x, op.pos.y, op.pos.z, FACE_NONE, marrow.PORT_DOMAIN_ITEM, k.hash, k.meta_id, fit, false)
-        if took > 0i64 {
-            let rem: ItemStack = provide { LiveTsRead(0u8), LiveTsWrite(0u8) } {
-                push_to_endpoints(mut st.world, eps.view_of(), ItemStack { key: k, count: took }, false)
-            }
-            if !ItemStack.is_empty(rem) {
-                drop_stack_safe(st, op.pos, rem)
-            }
-        }
-    }
-}
-
 priv fn handle_paint_kit_use(
     mut st: TsLiveState,
     ev: marrow.EventContext,
@@ -573,28 +646,31 @@ priv fn handle_paint_kit_use(
     sneaking: bool,
     creative: bool,
     now_tick: u64,
-) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
     let pid: u32 = ev.player_id
     let slot: u16 = held_slot_for(pid, ev.hand)
     let inv: PlayerInv = read_player_inv(st, pid, ItemStack.empty(), now_tick)
     let held: ItemStack = inv.slots[slot.to_u64()]
     if held.key.hash != ts_hash(ITM_PAINT_KIT) { return false }
-    let pd: PaintData = lookup_paint_data(st.world.components, held.key.meta_id)
+    let pd: PaintData = lookup_paint_data_live(st.world.components, held.key.meta_id)
 
     if sneaking {
-        // Sample solid full-cube non-block-entity block.
+        // Sample solid, occluding, full-cube, non-block-entity block (require BOTH BLOCK_OCCLUDES and BLOCK_FULL_CUBE).
         let sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
         if sid == 0u32 || sid == marrow.BLOCK_UNLOADED { return true }
         let s_arr: [u32; 1] = [sid]
         let f_arr: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
         let fn_cnt: u32 = marrow.WorldRead.block_facts(s_arr, mut f_arr)
-        if fn_cnt == 1u32 && (f_arr[0u64].flags & marrow.BLOCK_ENTITY) == 0u32
-            && (f_arr[0u64].flags & (marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_LAVA | marrow.BLOCK_REPLACEABLE)) == 0u32
+        let req_flags: u32 = marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE
+        let bad_flags: u32 = marrow.BLOCK_ENTITY | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_LAVA | marrow.BLOCK_REPLACEABLE
+        if fn_cnt == 1u32
+            && (f_arr[0u64].flags & req_flags) == req_flags
+            && (f_arr[0u64].flags & bad_flags) == 0u32
             && !st.world.node_by_pos.contains(pos)
         {
             let sn: str = read_state_name_live(pos)
             if !sn.is_empty() {
-                let nm: u32 = intern_paint_data(mut st.world.components, sn, pd.damage)
+                let nm: u32 = intern_paint_state_preserving(mut st.world.components, held.key.meta_id, sn)
                 PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_PAINT_KIT), nm, 1i64))
                 flush_player_inv(mut st, pid, inv, now_tick)
                 st.world.dirty = true
@@ -611,12 +687,14 @@ priv fn handle_paint_kit_use(
     if st.world.nodes[ni].paint_state == pd.state_name { return true }
     if k == .Trim {
         st.world.nodes[ni].kind = .PaintedTrim
+        let _ = st.pending_trim_swaps.insert(pos)
         if marrow.WorldRead.block_state_id("toms_storage:painted_trim") is .Some(psid) {
             marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, psid)
         }
     }
     st.world.nodes[ni].paint_state = pd.state_name.clone()
     st.world.dirty = true
+    broadcast_mimic(mut st, pos, pd.state_name)
     marrow.WorldWrite.mark_section_dirty(pos.dim, pos.x >> 4i32, pos.y >> 4i32, pos.z >> 4i32)
     marrow.WorldWrite.play_sound(
         mc_hash("item.bucket.empty"), 0u64, pos.dim,
@@ -624,22 +702,23 @@ priv fn handle_paint_kit_use(
         1.0f32, 1.0f32, 0u16,
     )
     if !creative {
-        let next_dmg: u32 = pd.damage + 1u32
-        if next_dmg >= PAINT_KIT_DURABILITY {
-            PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(mc_hash("bucket"), 0u32, 1i64))
-        } else {
-            let nm: u32 = intern_paint_data(mut st.world.components, pd.state_name, next_dmg)
-            PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_PAINT_KIT), nm, 1i64))
+        let dr: marrow.ItemDamageResult = marrow.WorldWrite.damage_player_item(pid, slot, 1u32)
+        if st.pending_pid == pid && slot.to_u64() < PLAYER_INV_SLOTS {
+            st.pending_slots[slot.to_u64()].active = false
         }
-        flush_player_inv(mut st, pid, inv, now_tick)
+        if dr.broke {
+            PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(mc_hash("bucket"), 0u32, 1i64))
+            flush_player_inv(mut st, pid, inv, now_tick)
+        }
     }
     true
 }
 
-priv fn handle_configurator_use(
+priv fn handle_configurator_action(
     mut st: TsLiveState,
     pid: u32,
     hand: u8,
+    rclk: bool,
     use_on: Option<Pos3>,
     sneaking: bool,
     now_tick: u64,
@@ -648,7 +727,7 @@ priv fn handle_configurator_use(
     let inv: PlayerInv = read_player_inv(st, pid, ItemStack.empty(), now_tick)
     let held: ItemStack = inv.slots[slot.to_u64()]
     if held.key.hash != ts_hash(ITM_CONFIGURATOR) { return false }
-    let cd: ConfiguratorData = lookup_configurator(st.world.components, held.key.meta_id)
+    let cd: ConfiguratorData = lookup_configurator_live(st.world.components, held.key.meta_id)
     if cd.last_action > 0u64 && now_tick >= cd.last_action && now_tick - cd.last_action < 3u64 {
         return true
     }
@@ -661,31 +740,99 @@ priv fn handle_configurator_use(
             PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_CONFIGURATOR), 0u32, 1i64))
             flush_player_inv(mut st, pid, inv, now_tick)
         } else if use_on is .Some(up) {
-            if cd.selecting && !sneaking && up != bp {
-                if st.world.block_filters.remove(bp) is .Some(bf0) {
-                    let bf: BlockFilter = move bf0
-                    if !BlockFilter.remove_connected(mut bf, up) {
-                        let dropped: ItemStack = TsWorld.remove_block_filter(mut st.world, up)
-                        if !ItemStack.is_empty(dropped) { drop_stack_safe(st, up, dropped) }
-                        let _ = BlockFilter.add_connected(mut bf, up)
+            if cd.selecting && !(sneaking && rclk) {
+                if rclk {
+                    if up != bp {
+                        if st.world.block_filters.remove(bp) is .Some(bf0) {
+                            let bf: BlockFilter = move bf0
+                            if !BlockFilter.remove_connected(mut bf, up) {
+                                let dropped: ItemStack = TsWorld.remove_block_filter(mut st.world, up)
+                                if !ItemStack.is_empty(dropped) { drop_stack_safe(st, up, dropped) }
+                                let _ = BlockFilter.add_connected(mut bf, up)
+                            }
+                            cd.selection.clear()
+                            for i in 0u64..bf.connected.len() { cd.selection.push(bf.connected[i]) }
+                            cd.last_action = now_tick
+                            st.world.block_filters.insert(bp, move bf)
+                            st.world.dirty = true
+                            marrow.Save.mark_dirty()
+                            write_configurator_slot(mut st, pid, slot, mut inv, cd, now_tick)
+                            return true
+                        }
                     }
-                    cd.selection.clear()
-                    for i in 0u64..bf.connected.len() { cd.selection.push(bf.connected[i]) }
-                    cd.last_action = now_tick
-                    st.world.block_filters.insert(bp, move bf)
-                    st.world.dirty = true
-                    let enc: Vec<u8> = encode_configurator(cd)
-                    let nm: u32 = intern_single_comp(mut st.world.components, COMP_CONFIGURATOR, enc.view_of())
-                    PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_CONFIGURATOR), nm, 1i64))
+                    // Clicking the bound block itself exits selection and falls through to reopen.
+                    PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_CONFIGURATOR), 0u32, 1i64))
                     flush_player_inv(mut st, pid, inv, now_tick)
+                    open_player_session(mut st, pid, SCREEN_INV_CONFIGURATOR, bp, slot, .PlayerSlot { slot: slot }, false, now_tick)
+                    return true
+                } else if !sneaking {
+                    // Left-click: two-corner mass AABB selection (upstream: dx * dy * dz < 64).
+                    if cd.mass_select && cd.box_start.dim == up.dim {
+                        let x0: i32 = if cd.box_start.x < up.x { cd.box_start.x } else { up.x }
+                        let x1: i32 = if cd.box_start.x > up.x { cd.box_start.x } else { up.x }
+                        let y0: i32 = if cd.box_start.y < up.y { cd.box_start.y } else { up.y }
+                        let y1: i32 = if cd.box_start.y > up.y { cd.box_start.y } else { up.y }
+                        let z0: i32 = if cd.box_start.z < up.z { cd.box_start.z } else { up.z }
+                        let z1: i32 = if cd.box_start.z > up.z { cd.box_start.z } else { up.z }
+                        let dx: i64 = (x1 - x0).to_i64()
+                        let dy: i64 = (y1 - y0).to_i64()
+                        let dz: i64 = (z1 - z0).to_i64()
+                        // Also cap inclusive count so a flat 1x1x10000 strip cannot loop excessively.
+                        let inc_vol: i64 = (dx + 1i64) * (dy + 1i64) * (dz + 1i64)
+                        if dx * dy * dz < 64i64 && inc_vol <= 512i64 {
+                            if st.world.block_filters.remove(bp) is .Some(bf0) {
+                                let bf: BlockFilter = move bf0
+                                let ix: i32 = x0
+                                while ix <= x1 {
+                                    let iy: i32 = y0
+                                    while iy <= y1 {
+                                        let iz: i32 = z0
+                                        while iz <= z1 {
+                                            let cp: Pos3 = pos3(up.dim, ix, iy, iz)
+                                            if cp != bp && is_configurable_block(st, cp) {
+                                                let dropped: ItemStack = TsWorld.remove_block_filter(mut st.world, cp)
+                                                if !ItemStack.is_empty(dropped) { drop_stack_safe(st, cp, dropped) }
+                                                let _ = BlockFilter.add_connected(mut bf, cp)
+                                            }
+                                            iz += 1i32
+                                        }
+                                        iy += 1i32
+                                    }
+                                    ix += 1i32
+                                }
+                                cd.selection.clear()
+                                for i in 0u64..bf.connected.len() { cd.selection.push(bf.connected[i]) }
+                                st.world.block_filters.insert(bp, move bf)
+                                st.world.dirty = true
+                                marrow.Save.mark_dirty()
+                            }
+                        } else {
+                            send_toast(pid, "Area too big")
+                        }
+                        cd.mass_select = false
+                        cd.last_action = now_tick
+                        write_configurator_slot(mut st, pid, slot, mut inv, cd, now_tick)
+                    } else {
+                        cd.mass_select = true
+                        cd.box_start = up
+                        cd.last_action = now_tick
+                        write_configurator_slot(mut st, pid, slot, mut inv, cd, now_tick)
+                    }
+                    return true
+                } else {
+                    // Sneak + left-click aborts active mass selection.
+                    cd.mass_select = false
+                    cd.last_action = now_tick
+                    write_configurator_slot(mut st, pid, slot, mut inv, cd, now_tick)
                     return true
                 }
+            } else if rclk {
+                PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_CONFIGURATOR), 0u32, 1i64))
+                flush_player_inv(mut st, pid, inv, now_tick)
+                open_player_session(mut st, pid, SCREEN_INV_CONFIGURATOR, bp, slot, .PlayerSlot { slot: slot }, false, now_tick)
+                return true
             }
-            PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_CONFIGURATOR), 0u32, 1i64))
-            flush_player_inv(mut st, pid, inv, now_tick)
-            open_player_session(mut st, pid, SCREEN_INV_CONFIGURATOR, bp, slot, .PlayerSlot { slot: slot }, false, now_tick)
-            return true
-        } else {
+        } else if rclk {
             // Right-click in air finishes selection and reopens the configurator menu.
             PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_CONFIGURATOR), 0u32, 1i64))
             flush_player_inv(mut st, pid, inv, now_tick)
@@ -696,19 +843,38 @@ priv fn handle_configurator_use(
 
     let .Some(tp) = use_on else { return false }
     if tp.dim != pdim || Pos3.center_dist_sqr(tp, ppos) >= 256.0f64 { return false }
+
+    // Left-clicking an Inventory Connector highlights all connected inventories/blocks.
+    if !rclk {
+        if TsWorld.kind_at(st.world, tp) is .Some(tk) {
+            if tk == .Connector {
+                let eps: Vec<MergedEndpoint> = provide { LiveTsRead(0u8) } {
+                    refresh_connector_interfaces(mut st.world, tp)
+                    build_connector_network(st.world, tp)
+                }
+                let ncd: ConfiguratorData = ConfiguratorData.empty()
+                ncd.show_inv_box = true
+                ncd.last_action = now_tick
+                ncd.selection.push(tp)
+                for i in 0u64..eps.len() {
+                    if ncd.selection.len() >= MAX_FILTER_CONNECTED { break }
+                    if !ncd.selection.contains(eps[i].pos) {
+                        ncd.selection.push(eps[i].pos)
+                    }
+                }
+                write_configurator_slot(mut st, pid, slot, mut inv, ncd, now_tick)
+                send_toast(pid, "Highlighted ${eps.len()} connected inventories")
+                return true
+            }
+        }
+    }
+
     let owner: Pos3 = match TsWorld.find_filter_owner(st.world, tp) {
         .Some(o) => o,
         .None => {
+            if !is_configurable_block(st, tp) { return false }
             let sn: str = read_state_name_live(tp)
             let bid: str = parse_block_state_id(sn)
-            if is_configurator_skip_id(bid, st.world.tags) { return false }
-            let is_mod_ok: bool = match TsWorld.kind_at(st.world, tp) {
-                .Some(k) => k == .Connector || k == .CableConnector || k == .CableConnectorFramed
-                    || k == .FilingCabinet || k == .OpenCrate || k == .Proxy || k == .Interface,
-                .None => false,
-            }
-            let is_van_ok: bool = vanilla_container_info(sn, FACE_DOWN).is_container
-            if !is_mod_ok && !is_van_ok { return false }
             let bf: BlockFilter = BlockFilter.new(tp)
             if is_vanilla_chest_id(bid) {
                 let (_c, partner_o, _sc) = provide { LiveTsRead(0u8) } { canonicalize_vanilla_chest(tp, sn) }
@@ -718,10 +884,19 @@ priv fn handle_configurator_use(
             }
             st.world.block_filters.insert(tp, move bf)
             st.world.dirty = true
+            marrow.Save.mark_dirty()
             tp
         },
     }
-    open_player_session(mut st, pid, SCREEN_INV_CONFIGURATOR, owner, slot, .PlayerSlot { slot: slot }, false, now_tick)
+    if rclk {
+        open_player_session(mut st, pid, SCREEN_INV_CONFIGURATOR, owner, slot, .PlayerSlot { slot: slot }, false, now_tick)
+    } else if st.world.block_filters.get_view(owner) is .Some(bf) {
+        let ncd: ConfiguratorData = ConfiguratorData.empty()
+        ncd.show_inv_box = true
+        ncd.last_action = now_tick
+        for i in 0u64..bf.connected.len() { ncd.selection.push(bf.connected[i]) }
+        write_configurator_slot(mut st, pid, slot, mut inv, ncd, now_tick)
+    }
     true
 }
 
@@ -752,9 +927,13 @@ priv fn process_c2s_packet(mut st: TsLiveState, pid: u32, pkt: C2sPacket, now_ti
     }
     sync_active_screen_cfg(st)
     if !res.toast.is_empty() {
-        send_toast(mut st, pid, res.toast)
+        send_toast(pid, res.toast)
     }
     if st.world.dirty {
+        let pinned: Vec<u32> = pin_persisted_metas(mut st.world)
+        for i in 0u64..pinned.len() {
+            let _ = push_meta_to_host(st.world.components, pinned[i])
+        }
         marrow.Save.mark_dirty()
     }
 }
@@ -802,6 +981,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.W
             let _ = marrow.WorldWrite.port_unregister(op.pos.dim, op.pos.x, op.pos.y, op.pos.z, op.face, marrow.PORT_DOMAIN_ITEM)
         }
         sl[0u64].owned_ports.clear()
+        let _ = marrow.Gpu.clear_block_mimics()
         TsRenderCache.destroy(mut sl[0u64].render)
         TsUiState.reset_screen(mut sl[0u64].ui)
         marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "0")
@@ -819,6 +999,11 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.Data, marrow.Save } {
     sl[0u64].local_screen_pid = 0u32
     sl[0u64].owned_ports.clear()
     sl[0u64].last_block_change_seq = 0u64
+    sl[0u64].pending_mimics.clear()
+    sl[0u64].last_comparator = Map.new<Pos3, u8>()
+    sl[0u64].pending_trim_swaps = Set.new<Pos3>()
+    sl[0u64].pending_state_sync.clear()
+    sl[0u64].need_resync_mimics = true
     TsUiState.reset_screen(mut sl[0u64].ui)
     marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "0")
     TsWorld.clear_world_data(mut sl[0u64].world)
@@ -843,6 +1028,7 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.Data, marrow.Save } {
         .Ok { .. } => {
             sl[0u64].need_reintern_components = true
             sl[0u64].need_resync_redstone = true
+            sl[0u64].need_resync_mimics = true
             true
         },
         .Err { .. } => {
@@ -853,10 +1039,11 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.Data, marrow.Save } {
 }
 
 /// Saves persisted `TSAV` v1 world state.
-pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
+pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
     let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return false }
     defer marrow.state_release<TsStateBox>(move lease)
     let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let _pinned: Vec<u32> = pin_persisted_metas(mut sl[0u64].world)
     let raw: Vec<u8> = encode_world_save(sl[0u64].world)
     let key: u64 = std.hash.xxh64(SAVE_KEY_NAME, 0u64)
     if marrow.Save.save_blob(key, raw.view_of()) {
@@ -924,10 +1111,23 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRea
         for i in 0u64..rn {
             let rk: BlockKind = sl[0u64].world.nodes[i].kind
             let rp: bool = sl[0u64].world.nodes[i].emitter.powered
+            let p: Pos3 = sl[0u64].world.nodes[i].pos
             if rk == .LevelEmitter && rp {
-                let p: Pos3 = sl[0u64].world.nodes[i].pos
-                marrow.WorldWrite.redstone_set(p.dim, p.x, p.y, p.z, 15u8)
+                let rf: u8 = sl[0u64].world.nodes[i].facing
+                let (weak, strong) = emitter_redstone_signals(rf, true)
+                marrow.WorldWrite.redstone_set_sided(p.dim, p.x, p.y, p.z, weak, strong)
+            } else if BlockKind.renders_cable_mesh(rk) {
+                sync_cable_state_at(sl[0u64].world, p)
             }
+            if rk == .FilingCabinet || rk == .Connector || rk == .Interface || rk == .Proxy {
+                sync_comparator_at(mut sl[0u64], p)
+            }
+        }
+        let pids_m: [u32; 64] = [0u32; 64]
+        let pm_n: u32 = marrow.WorldRead.player_list(mut pids_m)
+        let pm_lim: u64 = if pm_n.to_u64() > 64u64 { 64u64 } else { pm_n.to_u64() }
+        for i in 0u64..pm_lim {
+            send_all_mimics_to_player(sl[0u64], pids_m[i])
         }
     }
 
@@ -948,7 +1148,8 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRea
         }
     }
 
-    // Watch `WorldRead.block_changes` to drop `BlockFilter` items if a vanilla chest is broken (see GAP-07).
+    // Safety net for non-player removal (explosions/pistons/setblock) of filtered vanilla blocks;
+    // player breaks are already handled atomically in `on_block_break` (which removes the entry first, so never double-drops).
     if !sl[0u64].world.block_filters.is_empty() {
         let changes: [marrow.BlockChange; 64] = [marrow.block_change_empty(); 64]
         let cn: u32 = marrow.WorldRead.block_changes(sl[0u64].last_block_change_seq, mut changes)
@@ -966,8 +1167,48 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRea
         }
     }
 
-    // Also reconcile any `/setblock`-placed or removed tracked nodes cleanly when block_changes fires.
-    drain_owned_portbus_inputs(mut sl[0u64])
+    // Drain deferred MBSP cable / non-player terminal state syncs once the chunk mirror reflects the placed block.
+    if !sl[0u64].pending_state_sync.is_empty() {
+        let pq: Vec<Pos3> = std.mem.replace<Vec<Pos3>>(mut sl[0u64].pending_state_sync, Vec.new<Pos3>())
+        for i in 0u64..pq.len() {
+            let pp: Pos3 = pq[i]
+            if TsWorld.node_idx(sl[0u64].world, pp) is .Some(ni) {
+                let pk: BlockKind = sl[0u64].world.nodes[ni].kind
+                let cur_sn: str = read_state_name_live(pp)
+                let want_id: str = "toms_storage:${BlockKind.path(pk)}"
+                if parse_block_state_id(cur_sn) == want_id {
+                    if BlockKind.is_terminal(pk) {
+                        sl[0u64].world.nodes[ni].facing = terminal_attach_face_from_state(cur_sn)
+                        TsWorld.refresh_conn_masks_around(mut sl[0u64].world, pp)
+                        sync_cable_states_around(sl[0u64].world, pp)
+                    } else if BlockKind.renders_cable_mesh(pk) {
+                        sync_cable_state_at(sl[0u64].world, pp)
+                    }
+                } else if sl[0u64].pending_state_sync.len() < 256u64 && marrow.WorldRead.is_loaded(pp.dim, pp.x >> 4i32, pp.z >> 4i32) {
+                    // Retry if mirror is still 1 tick behind (bounded).
+                    if cur_sn.is_empty() {
+                        sl[0u64].pending_state_sync.push(pp)
+                    }
+                }
+            }
+        }
+    }
+
+    // Refresh comparator outputs periodically (every 10 ticks, phase-staggered) for container-bearing blocks.
+    let cn_len: u64 = sl[0u64].world.nodes.len()
+    let comp_pos: Vec<Pos3> = Vec.new<Pos3>()
+    for i in 0u64..cn_len {
+        let ck: BlockKind = sl[0u64].world.nodes[i].kind
+        if ck == .FilingCabinet || ck == .Connector || ck == .Interface || ck == .Proxy {
+            let cp: Pos3 = sl[0u64].world.nodes[i].pos
+            if tick % 10u64 == Pos3.phase(cp, 10u64) {
+                comp_pos.push(cp)
+            }
+        }
+    }
+    for i in 0u64..comp_pos.len() {
+        sync_comparator_at(mut sl[0u64], comp_pos[i])
+    }
 
     provide { LiveTsRead(0u8), LiveTsWrite(0u8) } {
         step_world_tick(mut sl[0u64].world, tick)
@@ -1008,11 +1249,12 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRea
 }
 
 /// Client tick: updates tick counter and flushes queued C2S packets.
-pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Net } {
+pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Net, marrow.Gpu, marrow.WorldRead } {
     let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return false }
     defer marrow.state_release<TsStateBox>(move lease)
     let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
     sl[0u64].last_client_tick = marrow.Core.tick()
+    apply_pending_mimics_client(mut sl[0u64])
     flush_ui_outbox(mut sl[0u64])
     true
 }
@@ -1045,8 +1287,9 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net } {
     let e_edge: bool = (e_down && !sl[0u64].ui.prev_e) || marrow.Input.key_just_pressed(marrow.KEY_E)
     sl[0u64].ui.prev_e = e_down
 
-    let b_down: bool = marrow.Input.key_down(KEYBIND_OPEN_TERMINAL_DEFAULT)
-    let b_edge: bool = (b_down && !sl[0u64].ui.prev_b) || marrow.Input.key_just_pressed(KEYBIND_OPEN_TERMINAL_DEFAULT)
+    let kb_h: u64 = ts_hash(KEYBIND_OPEN_TERMINAL_PATH)
+    let b_down: bool = marrow.Input.keybind_down(kb_h)
+    let b_edge: bool = (b_down && !sl[0u64].ui.prev_b) || marrow.Input.keybind_just_pressed(kb_h)
     sl[0u64].ui.prev_b = b_down
 
     if open_sid != SCREEN_NONE {
@@ -1064,14 +1307,14 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net } {
             sl[0u64].ui.outbox.push(C2sPacket { screen_id: open_sid, screen_rev: open_rev, body: .CloseScreen })
         }
     } else if b_edge && !marrow.Ui.gui_screen_open() {
-        // Default `B` keybind (Controls-screen rebinding awaits GAP-03).
+        // Rebindable `key.toms_storage.open_terminal` (registered in Options -> Controls via TBL_KEYBIND).
         sl[0u64].ui.outbox.push(C2sPacket { screen_id: 0u16, screen_rev: 0u32, body: .OpenTerminal })
     }
     flush_ui_outbox(mut sl[0u64])
 }
 
 /// Renders active `tomsstorage` GUI or in-game HUD overlays.
-pub fn on_hud_2d() -> bool needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Net } {
+pub fn on_hud_2d() -> bool needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Data, marrow.Net } {
     let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return false }
     defer marrow.state_release<TsStateBox>(move lease)
     let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
@@ -1194,9 +1437,20 @@ pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net } {
     let any: bool = false
     while marrow.Net.recv(ch, mut buf) is .Some((_sender, plen)) {
         if plen.to_u64() <= 300u64 {
-            if decode_s2c_toast(buf[0u64..plen.to_u64()]) is .Some(msg) {
-                sl[0u64].ui.toast_text = move msg
-                sl[0u64].ui.toast_until_tick = sl[0u64].last_client_tick + 60u64
+            if decode_s2c(buf[0u64..plen.to_u64()]) is .Some(msg) {
+                match msg {
+                    .Toast { text } => {
+                        sl[0u64].ui.toast_text = move text
+                        sl[0u64].ui.toast_until_tick = sl[0u64].last_client_tick + 60u64
+                    },
+                    .Mimic { pos, state_name } => {
+                        sl[0u64].pending_mimics.push((pos, move state_name))
+                    },
+                    .MimicClear => {
+                        sl[0u64].pending_mimics.clear()
+                        sl[0u64].need_resync_mimics = true
+                    },
+                }
                 any = true
             }
         }
@@ -1206,7 +1460,7 @@ pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net } {
 
 /// Tracks newly placed `toms_storage` blocks, restores `paint_state` from `meta_id`,
 /// flips `level_emitter` facing outward (`clickedFace`), and registers `PortBus` endpoints.
-pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
     let .Some(lease) = marrow.state_claim<TsStateBox>(new_live_box) else { return false }
     defer marrow.state_release<TsStateBox>(move lease)
     let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
@@ -1214,21 +1468,64 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
     let pos: Pos3 = pos3(ev.dim, ev.x, ev.y, ev.z)
     let .Some(kind) = block_kind_from_hash(ev.block_hash) else { return false }
 
-    let sn: str = read_state_name_live(pos)
-    let facing: u8 = face_from_name(parse_block_state_prop(sn, "facing")) ?? (
-        if ev.face < 6u8 { face_opposite(ev.face) } else { FACE_NORTH }
-    )
-    // Upstream LevelEmitterBlock.getStateForPlacement uses `ctx.getClickedFace()` (outward),
-    // whereas MarrowBlock BLK_FACE_CLICKED sets `getClickedFace().getOpposite()`.
-    if kind == .LevelEmitter && ev.face < 6u8 {
-        facing = ev.face
-        if marrow.WorldRead.block_state_id("toms_storage:level_emitter[facing=${face_name(facing)},powered=false]") is .Some(sid) {
-            marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, sid)
+    // Ignore self-triggered EV_BLOCK_PLACE from our own trim <-> painted_trim set_block swap.
+    // (Note: runtime initializes ev.player_id to HF_LOCAL_PLAYER_ENTITY when actor == 0, so check pending_trim_swaps & ev.item_hash.)
+    let is_player_place: bool = ev.item_hash == ts_hash(BlockKind.path(kind))
+    if !is_player_place && sl[0u64].pending_trim_swaps.contains(pos) {
+        if TsWorld.node_idx(sl[0u64].world, pos) is .Some(ei) {
+            let ek: BlockKind = sl[0u64].world.nodes[ei].kind
+            if kind == ek && (kind == .PaintedTrim || kind == .Trim) {
+                let _ = sl[0u64].pending_trim_swaps.remove(pos)
+                let ps: str = sl[0u64].world.nodes[ei].paint_state.clone()
+                if !ps.is_empty() {
+                    broadcast_mimic(mut sl[0u64], pos, ps)
+                }
+                return true
+            }
         }
     }
-    let pd: PaintData = lookup_paint_data(sl[0u64].world.components, ev.meta_id)
+
+    let raw_sn: str = read_state_name_live(pos)
+    let want_id: str = "toms_storage:${BlockKind.path(kind)}"
+    let mirror_ready: bool = parse_block_state_id(raw_sn) == want_id
+    let sn: str = if mirror_ready { raw_sn } else { "" }
+    let facing: u8 = face_from_name(parse_block_state_prop(sn, "facing")) ?? (
+        if ev.face < 6u8 {
+            // MarrowBlock.onPlace (/setblock, /fill) passes resolveStateFacing(state) directly;
+            // MarrowBlock.setPlacedBy (player) passes clickedFace.
+            if !is_player_place || kind == .LevelEmitter { ev.face } else { face_opposite(ev.face) }
+        } else { FACE_NORTH }
+    )
+    // 12-way terminal placement (matching upstream AbstractStorageTerminalBlock.getStateForPlacement):
+    // store 6-way attachment face in BlockNode.facing, and write (horizontal facing, pos=center|up|down, waterlogged).
+    if BlockKind.is_terminal(kind) {
+        let wl: str = if parse_block_state_prop(sn, "waterlogged") == "true" { "true" } else { "false" }
+        if is_player_place && ev.face < 6u8 {
+            let attach: u8 = face_opposite(ev.face)
+            let pos_s: str = if attach == FACE_UP { "up" } else if attach == FACE_DOWN { "down" } else { "center" }
+            let hf: u8 = if attach == FACE_UP || attach == FACE_DOWN {
+                match marrow.WorldRead.player_pose(ev.player_id) {
+                    .Some((_pp, yaw, _pitch)) => yaw_to_horiz_face(yaw),
+                    .None => if facing >= 2u8 && facing <= 5u8 { facing } else { FACE_NORTH },
+                }
+            } else {
+                attach
+            }
+            facing = attach
+            let want: str = "toms_storage:${BlockKind.path(kind)}[facing=${face_name(hf)},pos=${pos_s},waterlogged=${wl}]"
+            if marrow.WorldRead.block_state_id(want) is .Some(sid) {
+                marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, sid)
+            }
+        } else {
+            facing = terminal_attach_face_from_state(sn)
+        }
+    }
+    let pd: PaintData = lookup_paint_data_live(sl[0u64].world.components, ev.meta_id)
     if !TsWorld.place_node(mut sl[0u64].world, pos, kind, facing, pd.state_name) {
         return false
+    }
+    if !pd.state_name.is_empty() && BlockKind.is_paintable(kind) {
+        broadcast_mimic(mut sl[0u64], pos, pd.state_name)
     }
     if kind == .BasicHopper {
         let en: bool = marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z) == 0u8
@@ -1236,7 +1533,7 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
             sl[0u64].world.nodes[ni].hopper.enabled = en
         }
         let act_s: str = if en { "true" } else { "false" }
-        if marrow.WorldRead.block_state_id("toms_storage:basic_inventory_hopper[active=${act_s},facing=${face_name(facing)}]") is .Some(sid) {
+        if marrow.WorldRead.block_state_id("toms_storage:basic_inventory_hopper[enabled=${act_s},facing=${face_name(facing)}]") is .Some(sid) {
             marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, sid)
         }
     } else if kind == .Connector {
@@ -1248,7 +1545,26 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
             sl[0u64].world.nodes[ni].cable_conn.beacon_level = bl
         }
     }
+    if mirror_ready {
+        sync_cable_state_at(sl[0u64].world, pos)
+    } else if BlockKind.renders_cable_mesh(kind) || (BlockKind.is_terminal(kind) && !is_player_place) {
+        sl[0u64].pending_state_sync.push(pos)
+    }
+    for d in 0u8..6u8 {
+        let nbp: Pos3 = Pos3.step(pos, d)
+        if TsWorld.kind_at(sl[0u64].world, nbp) is .Some(nk) {
+            if BlockKind.renders_cable_mesh(nk) {
+                let nsn: str = read_state_name_live(nbp)
+                if parse_block_state_id(nsn) == "toms_storage:${BlockKind.path(nk)}" {
+                    sync_cable_state_at(sl[0u64].world, nbp)
+                } else {
+                    sl[0u64].pending_state_sync.push(nbp)
+                }
+            }
+        }
+    }
     sync_portbus_for_node(mut sl[0u64], pos, kind, true)
+    sync_comparator_at(mut sl[0u64], pos)
     marrow.Save.mark_dirty()
     true
 }
@@ -1256,7 +1572,7 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
 /// Removes broken `toms_storage` blocks, closes affected screens (refunding cursor),
 /// drops crafting-grid/cabinet/hopper-filter/`BlockFilter` items, and preserves `paint_state`
 /// atomically with `Core.suppress_vanilla_drops()`.
-pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
     let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return false }
     defer marrow.state_release<TsStateBox>(move lease)
     let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
@@ -1266,22 +1582,47 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
     let creative: bool = (ev.flags & EV_FLAG_CREATIVE) != 0u32
 
     let kind_o: Option<BlockKind> = TsWorld.kind_at(sl[0u64].world, pos)
+    // Ignore self-triggered committed removal from our own trim <-> painted_trim set_block swap.
+    if ((ev.flags & EV_FLAG_COMMITTED) != 0u32 || sl[0u64].pending_trim_swaps.contains(pos)) && kind_o is .Some(ck) {
+        if (ev.block_hash == ts_hash(BLK_TRIM) && ck == .PaintedTrim)
+            || (ev.block_hash == ts_hash(BLK_PAINTED_TRIM) && ck == .Trim)
+        {
+            return false
+        }
+    }
     let paint: str = match TsWorld.node_idx(sl[0u64].world, pos) {
         .Some(i) => sl[0u64].world.nodes[i].paint_state.clone(),
         .None => "",
     }
-    if kind_o.is_none() && !sl[0u64].world.block_filters.contains(pos) {
+    let has_own_bf: bool = sl[0u64].world.block_filters.contains(pos)
+    let owner_o: Option<Pos3> = if has_own_bf { .None } else { TsWorld.find_filter_owner(sl[0u64].world, pos) }
+    if kind_o.is_none() && !has_own_bf && owner_o.is_none() {
         return false
+    }
+    if owner_o is .Some(op) {
+        if sl[0u64].world.block_filters.remove(op) is .Some(bf0) {
+            let bf: BlockFilter = move bf0
+            let _ = BlockFilter.remove_connected(mut bf, pos)
+            sl[0u64].world.block_filters.insert(op, move bf)
+            sl[0u64].world.dirty = true
+        }
     }
     close_sessions_for_pos(mut sl[0u64], pos, tick)
     if kind_o is .Some(k) {
         sync_portbus_for_node(mut sl[0u64], pos, k, false)
         if k == .LevelEmitter {
-            marrow.WorldWrite.redstone_set(pos.dim, pos.x, pos.y, pos.z, 0u8)
+            marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, [0u8; 6], [0u8; 6])
         }
-        // Preserve paint_state on the dropped item without duplicating the vanilla loot drop.
+        if k == .FilingCabinet || k == .Connector || k == .Interface || k == .Proxy {
+            let _ = sl[0u64].last_comparator.remove(pos)
+            marrow.WorldWrite.comparator_set(pos.dim, pos.x, pos.y, pos.z, 0u8)
+        }
+        if !paint.is_empty() {
+            broadcast_mimic(mut sl[0u64], pos, "")
+        }
+        // Preserve paint_state + marrow:mimic on the dropped item without duplicating the vanilla loot drop.
         if !creative && !paint.is_empty() && BlockKind.is_paintable(k) && (ev.flags & EV_FLAG_COMMITTED) == 0u32 {
-            let mid: u32 = intern_paint_data(mut sl[0u64].world.components, paint, 0u32)
+            let mid: u32 = intern_painted_block_data(mut sl[0u64].world.components, paint)
             marrow.Core.suppress_vanilla_drops()
             drop_stack_safe(sl[0u64], pos, ItemStack.new(ts_hash(BlockKind.path(k)), mid, 1i64))
         }
@@ -1289,6 +1630,9 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
     let drops: Vec<ItemStack> = TsWorld.remove_node(mut sl[0u64].world, pos)
     for i in 0u64..drops.len() {
         drop_stack_safe(sl[0u64], pos, drops[i])
+    }
+    if kind_o.is_some() {
+        sync_cable_states_around(sl[0u64].world, pos)
     }
     marrow.Save.mark_dirty()
     true
@@ -1311,8 +1655,9 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.Data, marrow.Worl
     if !sl[0u64].world.node_by_pos.contains(pos) {
         if block_kind_from_hash(ev.block_hash) is .Some(bk) {
             let sn: str = read_state_name_live(pos)
-            let f: u8 = face_from_name(parse_block_state_prop(sn, "facing")) ?? FACE_NORTH
+            let f: u8 = if BlockKind.is_terminal(bk) { terminal_attach_face_from_state(sn) } else { face_from_name(parse_block_state_prop(sn, "facing")) ?? FACE_NORTH }
             let _ = TsWorld.place_node(mut sl[0u64].world, pos, bk, f, "")
+            sync_cable_states_around(sl[0u64].world, pos)
             sync_portbus_for_node(mut sl[0u64], pos, bk, true)
         }
     }
@@ -1328,7 +1673,7 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.Data, marrow.Worl
         }
     }
     if ev.item_hash == ts_hash(ITM_CONFIGURATOR) {
-        if handle_configurator_use(mut sl[0u64], pid, ev.hand, .Some(pos), sneaking, tick) {
+        if handle_configurator_action(mut sl[0u64], pid, ev.hand, true, .Some(pos), sneaking, tick) {
             marrow.Core.cancel_event()
             return true
         }
@@ -1342,22 +1687,41 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.Data, marrow.Worl
         flush_player_inv(mut sl[0u64], pid, inv, tick)
         sl[0u64].world.dirty = true
         marrow.Save.mark_dirty()
-        send_toast(mut sl[0u64], pid, "Bound Advanced Wireless Terminal")
+        send_toast(pid, "Bound Advanced Wireless Terminal")
         marrow.Core.cancel_event()
         return true
     }
     if BlockKind.is_paintable(kind) && !sl[0u64].world.nodes[ni].paint_state.is_empty() && is_axe_item(ev.item_hash, sl[0u64].world.tags) {
-        sl[0u64].world.nodes[ni].paint_state = ""
-        sl[0u64].world.dirty = true
-        marrow.WorldWrite.mark_section_dirty(pos.dim, pos.x >> 4i32, pos.y >> 4i32, pos.z >> 4i32)
-        marrow.WorldWrite.play_sound(
-            mc_hash("item.axe.strip"), 0u64, pos.dim,
-            marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 },
-            1.0f32, 1.0f32, 0u16,
-        )
-        marrow.Save.mark_dirty()
-        marrow.Core.cancel_event()
-        return true
+        let off_h: u64 = ItemCatalog.stack_from_handle(sl[0u64].world.catalog, marrow.WorldRead.player_slot_get(pid, PLAYER_OFFHAND_SLOT)).key.hash
+        let shield_intent: bool = ev.hand == 0u8 && off_h == mc_hash("shield") && !sneaking
+        if !shield_intent {
+            sl[0u64].world.nodes[ni].paint_state = ""
+            if kind == .PaintedTrim {
+                sl[0u64].world.nodes[ni].kind = .Trim
+                let _ = sl[0u64].pending_trim_swaps.insert(pos)
+                if marrow.WorldRead.block_state_id("toms_storage:trim") is .Some(tsid) {
+                    marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, tsid)
+                }
+            }
+            sl[0u64].world.dirty = true
+            broadcast_mimic(mut sl[0u64], pos, "")
+            marrow.WorldWrite.mark_section_dirty(pos.dim, pos.x >> 4i32, pos.y >> 4i32, pos.z >> 4i32)
+            marrow.WorldWrite.play_sound(
+                mc_hash("item.axe.strip"), 0u64, pos.dim,
+                marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 },
+                1.0f32, 1.0f32, 0u16,
+            )
+            if !creative {
+                let aslot: u16 = held_slot_for(pid, ev.hand)
+                let _ = marrow.WorldWrite.damage_player_item(pid, aslot, 1u32)
+                if sl[0u64].pending_pid == pid && aslot.to_u64() < PLAYER_INV_SLOTS {
+                    sl[0u64].pending_slots[aslot.to_u64()].active = false
+                }
+            }
+            marrow.Save.mark_dirty()
+            marrow.Core.cancel_event()
+            return true
+        }
     }
 
     // Ignore offhand duplicate when interacting with normal block GUIs while sneaking with a block item.
@@ -1372,7 +1736,7 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.Data, marrow.Worl
             let (_e, u) = snapshot_endpoints(sl[0u64].world, eps.view_of())
             u
         }
-        send_toast(mut sl[0u64], pid, "Inventory Connector: ${usage.free_slots} free/${usage.all_slots} slots (in ${usage.inventories} inventories).")
+        send_toast(pid, "Inventory Connector: ${usage.free_slots} free/${usage.all_slots} slots (in ${usage.inventories} inventories).")
         marrow.Core.cancel_event()
         return true
     }
@@ -1381,7 +1745,7 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.Data, marrow.Worl
         let inv: PlayerInv = read_player_inv(sl[0u64], pid, ItemStack.empty(), tick)
         let ok: bool = provide { LiveTsRead(0u8) } { can_interact_terminal(sl[0u64].world, pos, caller, inv, false) }
         if ok {
-            if kind == .CraftingTerminal { refresh_terminal_craft_result(mut sl[0u64].world, pos) }
+            if kind == .CraftingTerminal { provide { LiveTsRead(0u8) } { refresh_terminal_craft_result_live(mut sl[0u64].world, pos) } }
             let sid: u16 = if kind == .CraftingTerminal { SCREEN_CRAFTING_TERMINAL } else { SCREEN_STORAGE_TERMINAL }
             open_player_session(mut sl[0u64], pid, sid, pos, NO_SLOT, .PlayerSlot { slot: NO_SLOT }, false, tick)
             let (ents, usage) = provide { LiveTsRead(0u8) } {
@@ -1391,7 +1755,7 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.Data, marrow.Worl
             sl[0u64].ui.cached_entries = move ents
             sl[0u64].ui.cached_usage = usage
         } else {
-            send_toast(mut sl[0u64], pid, "Terminal out of range")
+            send_toast(pid, "Terminal out of range")
         }
         marrow.Core.cancel_event()
         return true
@@ -1422,7 +1786,7 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.Data, marrow.Worl
             if allowed {
                 open_player_session(mut sl[0u64], pid, SCREEN_INVENTORY_LINK, pos, NO_SLOT, .PlayerSlot { slot: NO_SLOT }, false, tick)
             } else {
-                send_toast(mut sl[0u64], pid, "Access Denied")
+                send_toast(pid, "Access Denied")
             }
             marrow.Core.cancel_event()
             return true
@@ -1446,7 +1810,7 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.Data, marrow.Worl
             }
             sl[0u64].world.dirty = true
             marrow.Save.mark_dirty()
-            send_toast(mut sl[0u64], pid, "Filter: ${ItemCatalog.name_of(sl[0u64].world.catalog, new_f.key.hash)}")
+            send_toast(pid, "Filter: ${ItemCatalog.name_of(sl[0u64].world.catalog, new_f.key.hash)}")
         } else if sneaking {
             if !ItemStack.is_empty(old_f) && is_filter_item_hash(old_f.key.hash) {
                 let rem: ItemStack = PlayerInv.insert_main(mut inv, old_f, sl[0u64].world.catalog, true, NO_SLOT, false)
@@ -1456,10 +1820,10 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.Data, marrow.Worl
             sl[0u64].world.nodes[ni].hopper.filter = ItemStack.empty()
             sl[0u64].world.dirty = true
             marrow.Save.mark_dirty()
-            send_toast(mut sl[0u64], pid, "Filter: Empty")
+            send_toast(pid, "Filter: Empty")
         } else {
             let nm: str = if ItemStack.is_empty(old_f) { "Empty" } else { ItemCatalog.name_of(sl[0u64].world.catalog, old_f.key.hash) }
-            send_toast(mut sl[0u64], pid, "Filter: ${nm}")
+            send_toast(pid, "Filter: ${nm}")
         }
         marrow.Core.cancel_event()
         return true
@@ -1474,7 +1838,10 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.Data, marrow.WorldRea
     let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
     ensure_host_data(mut sl[0u64])
     let ev: marrow.EventContext = marrow.Core.event_context()
-    if (ev.flags & marrow.EV_FLAG_ENTITY_INTERACT) != 0u32 { return 0u16 }
+    let skip_flags: u32 = marrow.EV_FLAG_ENTITY_INTERACT | marrow.EV_FLAG_ITEM_FINISH_USE
+        | marrow.EV_FLAG_ITEM_USE_TICK | marrow.EV_FLAG_ITEM_RELEASE_USE
+        | marrow.EV_FLAG_ITEM_STACK_ON_ME | marrow.EV_FLAG_ITEM_STACK_ON_OTHER
+    if (ev.flags & skip_flags) != 0u32 { return 0u16 }
     let pid: u32 = ev.player_id
     let tick: u64 = marrow.Core.tick()
     let sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
@@ -1492,7 +1859,7 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.Data, marrow.WorldRea
     }
     if ev.item_hash == ts_hash(ITM_CONFIGURATOR) {
         let uo: Option<Pos3> = if on_block { .Some(pos) } else { .None }
-        if handle_configurator_use(mut sl[0u64], pid, ev.hand, uo, sneaking, tick) {
+        if handle_configurator_action(mut sl[0u64], pid, ev.hand, true, uo, sneaking, tick) {
             marrow.Core.cancel_event()
             return SCREEN_INV_CONFIGURATOR
         }
@@ -1520,7 +1887,7 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.Data, marrow.WorldRea
                     let caller: CallerCtx = build_caller(pid, tick, marrow.Core.rng_seed())
                     let inv: PlayerInv = read_player_inv(sl[0u64], pid, ItemStack.empty(), tick)
                     if provide { LiveTsRead(0u8) } { can_interact_terminal(sl[0u64].world, hp, caller, inv, false) } {
-                        if k == .CraftingTerminal { refresh_terminal_craft_result(mut sl[0u64].world, hp) }
+                        if k == .CraftingTerminal { provide { LiveTsRead(0u8) } { refresh_terminal_craft_result_live(mut sl[0u64].world, hp) } }
                         let sid: u16 = if k == .CraftingTerminal { SCREEN_CRAFTING_TERMINAL } else { SCREEN_STORAGE_TERMINAL }
                         open_player_session(mut sl[0u64], pid, sid, hp, NO_SLOT, .PlayerSlot { slot: NO_SLOT }, true, tick)
                         let (ents, usage) = provide { LiveTsRead(0u8) } {
@@ -1548,7 +1915,7 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.Data, marrow.WorldRea
                     flush_player_inv(mut sl[0u64], pid, inv, tick)
                     sl[0u64].world.dirty = true
                     marrow.Save.mark_dirty()
-                    send_toast(mut sl[0u64], pid, "Bound Advanced Wireless Terminal")
+                    send_toast(pid, "Bound Advanced Wireless Terminal")
                     marrow.Core.cancel_event()
                     return 1u16
                 }
@@ -1557,29 +1924,29 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.Data, marrow.WorldRea
         }
         let inv: PlayerInv = read_player_inv(sl[0u64], pid, ItemStack.empty(), tick)
         let held: ItemStack = inv.slots[slot.to_u64()]
-        let .Some(bp) = lookup_bound_pos(sl[0u64].world.components, held.key.meta_id) else { return 0u16 }
+        let .Some(bp) = lookup_bound_pos_live(sl[0u64].world.components, held.key.meta_id) else { return 0u16 }
         if !marrow.WorldRead.is_loaded(bp.dim, bp.x >> 4i32, bp.z >> 4i32) {
-            send_toast(mut sl[0u64], pid, "Terminal out of range (Not Loaded)")
+            send_toast(pid, "Terminal out of range (Not Loaded)")
             marrow.Core.cancel_event()
             return 0u16
         }
         let .Some(k) = TsWorld.kind_at(sl[0u64].world, bp) else {
-            send_toast(mut sl[0u64], pid, "Invalid block")
+            send_toast(pid, "Invalid block")
             marrow.Core.cancel_event()
             return 0u16
         }
         if !BlockKind.is_terminal(k) {
-            send_toast(mut sl[0u64], pid, "Invalid block")
+            send_toast(pid, "Invalid block")
             marrow.Core.cancel_event()
             return 0u16
         }
         let caller: CallerCtx = build_caller(pid, tick, marrow.Core.rng_seed())
         if !provide { LiveTsRead(0u8) } { can_interact_terminal(sl[0u64].world, bp, caller, inv, false) } {
-            send_toast(mut sl[0u64], pid, "Terminal out of range")
+            send_toast(pid, "Terminal out of range")
             marrow.Core.cancel_event()
             return 0u16
         }
-        if k == .CraftingTerminal { refresh_terminal_craft_result(mut sl[0u64].world, bp) }
+        if k == .CraftingTerminal { provide { LiveTsRead(0u8) } { refresh_terminal_craft_result_live(mut sl[0u64].world, bp) } }
         let sid: u16 = if k == .CraftingTerminal { SCREEN_CRAFTING_TERMINAL } else { SCREEN_STORAGE_TERMINAL }
         open_player_session(mut sl[0u64], pid, sid, bp, NO_SLOT, .PlayerSlot { slot: NO_SLOT }, true, tick)
         let (ents, usage) = provide { LiveTsRead(0u8) } {
@@ -1599,6 +1966,7 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.Gpu, marro
     let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return 0u32 }
     defer marrow.state_release<TsStateBox>(move lease)
     let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    apply_pending_mimics_client(mut sl[0u64])
     let pid: u32 = local_player_id()
     let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
     let hm: ItemStack = if sel <= 8u32 {
@@ -1625,4 +1993,547 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.Gpu, marro
     let draws: u32 = submit_world_render(mut rc_tmp, sl[0u64].world, hm, ho, wt_target)
     sl[0u64].render = move rc_tmp
     draws
+}
+
+/// Formats a Marrow dimension ID as a readable Minecraft dimension name.
+pub fn dim_label(dim: i32) -> str {
+    if dim == 0i32 {
+        "minecraft:overworld"
+    } else if dim == -1i32 {
+        "minecraft:the_nether"
+    } else if dim == 1i32 {
+        "minecraft:the_end"
+    } else {
+        "dim:${dim}"
+    }
+}
+
+priv fn yaw_to_horiz_face(yaw_deg: f32) -> u8 {
+    let y: f64 = yaw_deg.to_f64()
+    let m: f64 = y - std.f64.floor(y / 360.0f64) * 360.0f64
+    let idx: i32 = std.f64.floor((m + 45.0f64) / 90.0f64).to_i32() & 3i32
+    match idx {
+        0i32 => FACE_SOUTH,
+        1i32 => FACE_WEST,
+        2i32 => FACE_NORTH,
+        _ => FACE_EAST,
+    }
+}
+
+priv fn terminal_attach_face_from_state(sn: str) -> u8 {
+    let p: str = parse_block_state_prop(sn, "pos")
+    if p == "up" { return FACE_UP }
+    if p == "down" { return FACE_DOWN }
+    face_from_name(parse_block_state_prop(sn, "facing")) ?? FACE_NORTH
+}
+
+priv fn sync_cable_state_at(w: TsWorld, pos: Pos3) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ni) = TsWorld.node_idx(w, pos) else { return }
+    let k: BlockKind = w.nodes[ni].kind
+    if !BlockKind.renders_cable_mesh(k) { return }
+    let cur_sn: str = read_state_name_live(pos)
+    if parse_block_state_id(cur_sn) != "toms_storage:${BlockKind.path(k)}" { return }
+    let wl: bool = k == .Cable && parse_block_state_prop(cur_sn, "waterlogged") == "true"
+    let want: str = cable_block_state_name(k, w.nodes[ni].facing, w.nodes[ni].conn_mask, wl)
+    if want.is_empty() || want == cur_sn { return }
+    if marrow.WorldRead.block_state_id(want) is .Some(sid) {
+        marrow.WorldWrite.set_block(pos.dim, pos.x, pos.y, pos.z, sid)
+    }
+}
+
+priv fn sync_cable_states_around(w: TsWorld, pos: Pos3) needs { marrow.WorldRead, marrow.WorldWrite } {
+    sync_cable_state_at(w, pos)
+    for d in 0u8..6u8 {
+        sync_cable_state_at(w, Pos3.step(pos, d))
+    }
+}
+
+priv fn broadcast_mimic(mut st: TsLiveState, pos: Pos3, state_name: str) needs { marrow.WorldRead, marrow.Net } {
+    // Queue for local client thread (integrated server / singleplayer) AND send S2C to all online players.
+    st.pending_mimics.push((pos, state_name.clone()))
+    let raw: Vec<u8> = encode_s2c_mimic(pos, state_name)
+    let ch: u64 = marrow.channel_hash(CHAN_S2C)
+    let pids: [u32; 64] = [0u32; 64]
+    let n: u32 = marrow.WorldRead.player_list(mut pids)
+    let lim: u64 = if n.to_u64() > 64u64 { 64u64 } else { n.to_u64() }
+    for i in 0u64..lim {
+        if pids[i] != 0u32 {
+            let _ = marrow.Net.send_player(pids[i], ch, raw.view_of())
+        }
+    }
+}
+
+priv fn send_all_mimics_to_player(st: TsLiveState, pid: u32) needs { marrow.Net } {
+    if pid == 0u32 { return }
+    let ch: u64 = marrow.channel_hash(CHAN_S2C)
+    let clr: Vec<u8> = encode_s2c_mimic_clear()
+    let _ = marrow.Net.send_player(pid, ch, clr.view_of())
+    for i in 0u64..st.world.nodes.len() {
+        if !st.world.nodes[i].paint_state.is_empty() {
+            let raw: Vec<u8> = encode_s2c_mimic(st.world.nodes[i].pos, st.world.nodes[i].paint_state)
+            let _ = marrow.Net.send_player(pid, ch, raw.view_of())
+        }
+    }
+}
+
+priv fn apply_pending_mimics_client(mut st: TsLiveState) needs { marrow.Gpu, marrow.WorldRead } {
+    if st.need_resync_mimics {
+        st.need_resync_mimics = false
+        let _ = marrow.Gpu.clear_block_mimics()
+        for i in 0u64..st.world.nodes.len() {
+            let ps: str = st.world.nodes[i].paint_state.clone()
+            if !ps.is_empty() {
+                let p: Pos3 = st.world.nodes[i].pos
+                if marrow.WorldRead.block_state_id(ps) is .Some(msid) {
+                    let _ = marrow.Gpu.set_block_mimic(p.dim, p.x, p.y, p.z, msid)
+                }
+            }
+        }
+        st.pending_mimics.clear()
+        return
+    }
+    if st.pending_mimics.is_empty() { return }
+    let q: Vec<(Pos3, str)> = std.mem.replace<Vec<(Pos3, str)>>(mut st.pending_mimics, Vec.new<(Pos3, str)>())
+    for i in 0u64..q.len() {
+        let (p, sn) = q[i]
+        if sn.is_empty() {
+            let _ = marrow.Gpu.set_block_mimic(p.dim, p.x, p.y, p.z, 0u32)
+        } else if marrow.WorldRead.block_state_id(sn) is .Some(msid) {
+            let _ = marrow.Gpu.set_block_mimic(p.dim, p.x, p.y, p.z, msid)
+        }
+    }
+}
+
+priv fn sync_comparator_at(mut st: TsLiveState, pos: Pos3) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(k) = TsWorld.kind_at(st.world, pos) else { return }
+    if k != .FilingCabinet && k != .Connector && k != .Interface && k != .Proxy { return }
+    if !marrow.WorldRead.is_loaded(pos.dim, pos.x >> 4i32, pos.z >> 4i32) { return }
+    let lvl: u8 = provide { LiveTsRead(0u8) } { calc_comparator_level(st.world, pos) }
+    let prev: Option<u8> = st.last_comparator.lookup(pos)
+    if prev is .Some(pv) {
+        if pv == lvl { return }
+    }
+    st.last_comparator.insert(pos, lvl)
+    marrow.WorldWrite.comparator_set(pos.dim, pos.x, pos.y, pos.z, lvl)
+}
+
+/// Pins any JVM-range `meta_id`s held inside persisted `tomsstorage` state into `world.components`
+/// (Blood-range) so enchanted/named/dyed/shulker/potion items survive JVM mirror eviction and world saves.
+priv fn pin_persisted_metas(mut w: TsWorld) -> Vec<u32> needs { marrow.WorldRead } {
+    let newly_pinned: Vec<u32> = Vec.new<u32>()
+    // 1. Filing cabinets
+    let cks: Vec<Pos3> = Vec.new<Pos3>()
+    let ckv: [Pos3] = w.cabinets.keys_view()
+    for i in 0u64..ckv.len() { cks.push(ckv[i]) }
+    for i in 0u64..cks.len() {
+        let cp: Pos3 = cks[i]
+        if w.cabinets.remove(cp) is .Some(fc0) {
+            let fc: FilingCabinet = move fc0
+            for si in 0u64..fc.slots.len() {
+                let m: u32 = fc.slots[si].key.meta_id
+                if m != 0u32 && m != META_ID_INVALID && m < component.BLOOD_META_ID_MIN {
+                    let pm: u32 = pin_meta_into_table(mut w.components, m)
+                    if pm != m {
+                        fc.slots[si].key.meta_id = pm
+                        newly_pinned.push(pm)
+                    }
+                }
+            }
+            w.cabinets.insert(cp, move fc)
+        }
+    }
+    // 2. Crafting terminal 3x3 grids
+    let tks: Vec<Pos3> = Vec.new<Pos3>()
+    let tkv: [Pos3] = w.terminals.keys_view()
+    for i in 0u64..tkv.len() { tks.push(tkv[i]) }
+    for i in 0u64..tks.len() {
+        let tp: Pos3 = tks[i]
+        if w.terminals.remove(tp) is .Some(ts0) {
+            let ts: TerminalState = move ts0
+            for gi in 0u64..9u64 {
+                let m: u32 = ts.craft_grid[gi].key.meta_id
+                if m != 0u32 && m != META_ID_INVALID && m < component.BLOOD_META_ID_MIN {
+                    let pm: u32 = pin_meta_into_table(mut w.components, m)
+                    if pm != m {
+                        ts.craft_grid[gi].key.meta_id = pm
+                        newly_pinned.push(pm)
+                    }
+                }
+            }
+            w.terminals.insert(tp, move ts)
+        }
+    }
+    // 3. Hopper & Level Emitter filters
+    for i in 0u64..w.nodes.len() {
+        let hm: u32 = w.nodes[i].hopper.filter.key.meta_id
+        if hm != 0u32 && hm != META_ID_INVALID && hm < component.BLOOD_META_ID_MIN {
+            let pm: u32 = pin_meta_into_table(mut w.components, hm)
+            if pm != hm {
+                w.nodes[i].hopper.filter.key.meta_id = pm
+                newly_pinned.push(pm)
+            }
+        }
+        let em: u32 = w.nodes[i].emitter.filter.meta_id
+        if em != 0u32 && em != META_ID_INVALID && em < component.BLOOD_META_ID_MIN {
+            let pm: u32 = pin_meta_into_table(mut w.components, em)
+            if pm != em {
+                w.nodes[i].emitter.filter.meta_id = pm
+                newly_pinned.push(pm)
+            }
+        }
+    }
+    // 4. BlockFilter items
+    let bks: Vec<Pos3> = Vec.new<Pos3>()
+    let bkv: [Pos3] = w.block_filters.keys_view()
+    for i in 0u64..bkv.len() { bks.push(bkv[i]) }
+    for i in 0u64..bks.len() {
+        let bp: Pos3 = bks[i]
+        if w.block_filters.remove(bp) is .Some(bf0) {
+            let bf: BlockFilter = move bf0
+            let m: u32 = bf.filter_item.key.meta_id
+            if m != 0u32 && m != META_ID_INVALID && m < component.BLOOD_META_ID_MIN {
+                let pm: u32 = pin_meta_into_table(mut w.components, m)
+                if pm != m {
+                    bf.filter_item.key.meta_id = pm
+                    newly_pinned.push(pm)
+                }
+            }
+            w.block_filters.insert(bp, move bf)
+        }
+    }
+    newly_pinned
+}
+
+priv fn is_configurable_block(st: TsLiveState, pos: Pos3) -> bool needs { marrow.WorldRead } {
+    let sn: str = read_state_name_live(pos)
+    let bid: str = parse_block_state_id(sn)
+    if bid.is_empty() || is_configurator_skip_id(bid, st.world.tags) { return false }
+    if TsWorld.kind_at(st.world, pos) is .Some(k) {
+        return k == .Connector || k == .CableConnector || k == .CableConnectorFramed
+            || k == .FilingCabinet || k == .OpenCrate || k == .Proxy || k == .Interface
+    }
+    marrow.WorldRead.port_info(pos.dim, pos.x, pos.y, pos.z, FACE_NONE).is_some()
+}
+
+priv fn write_configurator_slot(mut st: TsLiveState, pid: u32, slot: u16, mut inv: PlayerInv, cd: ConfiguratorData, now_tick: u64) needs { marrow.WorldWrite } {
+    let enc: Vec<u8> = encode_configurator(cd)
+    let nm: u32 = intern_single_comp(mut st.world.components, COMP_CONFIGURATOR, enc.view_of())
+    PlayerInv.set(mut inv, slot.to_u64(), ItemStack.new(ts_hash(ITM_CONFIGURATOR), nm, 1i64))
+    flush_player_inv(mut st, pid, inv, now_tick)
+}
+
+/// Syncs all painted-block mimics to a joining player.
+pub fn on_player_join() needs { marrow.Core, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    send_all_mimics_to_player(sl[0u64], ev.player_id)
+    sl[0u64].need_resync_mimics = true
+}
+
+/// Handles left-click block attacks (`HOOK_BLOCK_ATTACK`) for `InventoryConfigurator`:
+/// mass AABB selection (`< 64` volume), sneak+LMB abort, and `InventoryConnector` connected-block highlight.
+pub fn on_block_attack() needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.item_hash != ts_hash(ITM_CONFIGURATOR) { return }
+    ensure_host_data(mut sl[0u64])
+    let pid: u32 = ev.player_id
+    let tick: u64 = marrow.Core.tick()
+    let sneaking: bool = (ev.flags & EV_FLAG_SNEAKING) != 0u32
+    let pos: Pos3 = pos3(ev.dim, ev.x, ev.y, ev.z)
+    let _ = handle_configurator_action(mut sl[0u64], pid, 0u8, false, .Some(pos), sneaking, tick)
+    marrow.Core.cancel_event()
+}
+
+/// Handles synchronous multi-slot dynamic `PortBus` I/O (vanilla hoppers, droppers, and cross-mod `PortBus`)
+/// for `inventory_connector`, `inventory_interface`, `filing_cabinet`, `open_crate`, and `inventory_proxy`.
+pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(req) = marrow.WorldWrite.port_io_request() else { return }
+    if req.domain != marrow.PORT_DOMAIN_ITEM {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return
+    }
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return
+    }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let pos: Pos3 = pos3(req.dim, req.x, req.y, req.z)
+    let .Some(kind) = TsWorld.kind_at(sl[0u64].world, pos) else {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return
+    }
+    if kind != .Connector && kind != .Interface && kind != .FilingCabinet && kind != .OpenCrate && kind != .Proxy {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return
+    }
+    let qf: u8 = if req.query_face < 6u8 { req.query_face } else { FACE_NONE }
+    let (eps, _is_net, ok) = provide { LiveTsRead(0u8) } {
+        resolve_network_inventory(sl[0u64].world, pos, pos, qf)
+    }
+    if !ok || eps.is_empty() {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return
+    }
+
+    if req.op == marrow.PORT_IO_OP_QUERY {
+        let all: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+        if kind == .FilingCabinet {
+            if sl[0u64].world.cabinets.get_view(pos) is .Some(fc) {
+                for i in 0u64..fc.slots.len() {
+                    let s: ItemStack = fc.slots[i]
+                    if !ItemStack.is_empty(s) && ItemKey.is_valid(s.key) {
+                        all.push(marrow.PortSlotView {
+                            resource_hash: s.key.hash,
+                            amount: s.count,
+                            capacity: 1i64,
+                            meta_id: s.key.meta_id,
+                            flags: 0u32,
+                        })
+                    }
+                }
+            }
+        } else {
+            let (ents, _u) = provide { LiveTsRead(0u8) } {
+                snapshot_endpoints(sl[0u64].world, eps.view_of())
+            }
+            for i in 0u64..ents.len() {
+                let e: TerminalEntry = ents[i]
+                if e.count > 0i64 && ItemKey.is_valid(e.key) {
+                    let ms: i64 = ItemCatalog.max_stack(sl[0u64].world.catalog, e.key.hash)
+                    let cap: i64 = if e.count > ms { e.count } else { ms }
+                    all.push(marrow.PortSlotView {
+                        resource_hash: e.key.hash,
+                        amount: e.count,
+                        capacity: cap,
+                        meta_id: e.key.meta_id,
+                        flags: 0u32,
+                    })
+                }
+            }
+        }
+        let total: u64 = all.len()
+        let start: u64 = req.slot_start.to_u64()
+        let want_n: u64 = if req.amount <= 0i64 { 0u64 } else if req.amount.to_u64() > marrow.PORT_IO_MAX_SLOTS { marrow.PORT_IO_MAX_SLOTS } else { req.amount.to_u64() }
+        if start >= total || want_n == 0u64 {
+            let empty: [marrow.PortSlotView; 0] = []
+            let _ = marrow.port_io_reply_slots(total.to_u32(), empty)
+        } else {
+            let end: u64 = if total - start < want_n { total } else { start + want_n }
+            let _ = marrow.port_io_reply_slots(total.to_u32(), all.view_of()[start..end])
+        }
+        return
+    }
+
+    let key: ItemKey = ItemKey { hash: req.resource_hash, meta_id: req.meta_id }
+    if req.amount <= 0i64 || !ItemKey.is_valid(key) {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return
+    }
+    if req.op == marrow.PORT_IO_OP_INSERT {
+        let rem: ItemStack = provide { LiveTsRead(0u8), LiveTsWrite(0u8) } {
+            push_to_endpoints(mut sl[0u64].world, eps.view_of(), ItemStack { key: key, count: req.amount }, req.simulate)
+        }
+        let moved: i64 = if rem.count >= req.amount { 0i64 } else { req.amount - rem.count }
+        if !req.simulate && moved > 0i64 {
+            if kind == .FilingCabinet {
+                let pinned: Vec<u32> = pin_persisted_metas(mut sl[0u64].world)
+                for i in 0u64..pinned.len() {
+                    let _ = push_meta_to_host(sl[0u64].world.components, pinned[i])
+                }
+            }
+            sync_comparator_at(mut sl[0u64], pos)
+            if sl[0u64].world.dirty { marrow.Save.mark_dirty() }
+        }
+        let _ = marrow.port_io_reply_amount(moved)
+    } else if req.op == marrow.PORT_IO_OP_EXTRACT {
+        let took: ItemStack = provide { LiveTsRead(0u8), LiveTsWrite(0u8) } {
+            pull_from_endpoints(mut sl[0u64].world, eps.view_of(), key, req.amount, req.simulate)
+        }
+        if !req.simulate && took.count > 0i64 {
+            sync_comparator_at(mut sl[0u64], pos)
+            if sl[0u64].world.dirty { marrow.Save.mark_dirty() }
+        }
+        let _ = marrow.port_io_reply_amount(took.count)
+    } else {
+        let _ = marrow.port_io_reply_amount(0i64)
+    }
+}
+
+priv fn add_tip_gray(text: str) needs { marrow.Ui } {
+    let _ = marrow.Ui.tooltip_add_line(text, 0xAAAAAAFFu32, 0u8)
+}
+
+priv fn add_tip_info(shift: bool, lines: [str]) needs { marrow.Ui } {
+    if shift {
+        for i in 0u64..lines.len() {
+            let _ = marrow.Ui.tooltip_add_line(lines[i], 0xAAAAAAFFu32, 0u8)
+        }
+    } else {
+        let _ = marrow.Ui.tooltip_add_line("Hold SHIFT for more info.", 0x888888FFu32, marrow.TOOLTIP_STYLE_ITALIC)
+    }
+}
+
+priv fn add_tip_paintable() needs { marrow.Ui } {
+    let _ = marrow.Ui.tooltip_add_line("Can be painted", 0x55FF55FFu32, marrow.TOOLTIP_STYLE_ITALIC)
+}
+
+priv fn add_tip_filtered() needs { marrow.Ui } {
+    let _ = marrow.Ui.tooltip_add_line("Can be filtered", 0x55FFFFFFu32, marrow.TOOLTIP_STYLE_ITALIC)
+}
+
+/// Provides vanilla-screen dynamic item names (`Paint Kit (Oak Planks)`, `Inventory Trim (Stone Bricks)`)
+/// and upstream-matching `SHIFT` / `CTRL` / binding / paintable tooltips for all `toms_storage` items.
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    let h: u64 = ctx.item_hash
+    if h == 0u64 { return }
+    let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else { return }
+    defer marrow.state_release<TsStateBox>(move lease)
+    let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+    let w_ns: str = ItemCatalog.ns_of(sl[0u64].world.catalog, h)
+    if w_ns != RES_NS { return }
+
+    if ctx.kind == marrow.TOOLTIP_KIND_NAME {
+        let is_paint_named: bool = h == ts_hash(ITM_PAINT_KIT)
+            || h == ts_hash(BLK_PAINTED_TRIM)
+            || h == ts_hash(BLK_CABLE_FRAMED)
+            || h == ts_hash(BLK_CABLE_CONNECTOR_FRAMED)
+            || h == ts_hash(BLK_PROXY)
+        if !is_paint_named || ctx.meta_id == 0u32 { return }
+        let pd: PaintData = lookup_paint_data_live(sl[0u64].world.components, ctx.meta_id)
+        if pd.state_name.is_empty() { return }
+        let base: str = ItemCatalog.name_of(sl[0u64].world.catalog, h)
+        let bid: str = parse_block_state_id(pd.state_name)
+        let bnm: str = ItemCatalog.name_of(sl[0u64].world.catalog, prim.id_hash_full(bid))
+        let shown: str = if bnm.starts_with("Item #") { bid } else { bnm }
+        let _ = marrow.Ui.tooltip_set_name("${base} (${shown})", 0u32, 0u8)
+        return
+    }
+
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES { return }
+    let shift: bool = (ctx.flags & marrow.TOOLTIP_FLAG_SHIFT) != 0u32
+    let ctrl: bool = (ctx.flags & marrow.TOOLTIP_FLAG_CTRL) != 0u32
+
+    if h == ts_hash(BLK_CONNECTOR) {
+        let ls: [str; 3] = [
+            "Connects all touching inventories into one.",
+            "Use a Storage Terminal to access your items.",
+            "Trims can connect gaps between inventories.",
+        ]
+        add_tip_info(shift, ls)
+    } else if h == ts_hash(BLK_STORAGE_TERMINAL) {
+        let ls: [str; 2] = ["Gives access to your items.", "Place it on an inventory or connector."]
+        add_tip_info(shift, ls)
+    } else if h == ts_hash(BLK_CRAFTING_TERMINAL) {
+        let ls: [str; 3] = ["Gives access to your items.", "Place it on an inventory or connector.", "Has a built-in crafting table."]
+        add_tip_info(shift, ls)
+    } else if h == ts_hash(BLK_OPEN_CRATE) {
+        let ls: [str; 2] = ["Converts the block in front of it into an inventory.", "Beware: creates item entities."]
+        add_tip_info(shift, ls)
+    } else if h == ts_hash(BLK_TRIM) || h == ts_hash(BLK_PAINTED_TRIM) {
+        let ls: [str; 1] = ["Connects inventories with the Inventory Connector."]
+        add_tip_info(shift, ls)
+        add_tip_paintable()
+    } else if h == ts_hash(BLK_LEVEL_EMITTER) {
+        let ls: [str; 1] = ["Emits a redstone signal based on storage contents."]
+        add_tip_info(shift, ls)
+    } else if h == ts_hash(BLK_CABLE) {
+        let ls: [str; 2] = ["Connects inventories across long distances.", "Use Inventory Cable Connectors to attach inventories."]
+        add_tip_info(shift, ls)
+    } else if h == ts_hash(BLK_CABLE_FRAMED) {
+        let ls: [str; 2] = ["Connects inventories across long distances.", "Use Inventory Cable Connectors to attach inventories."]
+        add_tip_info(shift, ls)
+        add_tip_paintable()
+    } else if h == ts_hash(BLK_CABLE_CONNECTOR) {
+        let ls: [str; 2] = ["Connects an inventory to the Inventory Network.", "Point at a beacon to open Inventory Link."]
+        add_tip_info(shift, ls)
+        add_tip_filtered()
+    } else if h == ts_hash(BLK_CABLE_CONNECTOR_FRAMED) {
+        let ls: [str; 2] = ["Connects an inventory to the Inventory Network.", "Point at a beacon to open Inventory Link."]
+        add_tip_info(shift, ls)
+        add_tip_filtered()
+        add_tip_paintable()
+    } else if h == ts_hash(BLK_BASIC_HOPPER) {
+        let ls: [str; 3] = ["Import or export from your Inventory Network.", "Right click with an item to set the filter.", "Sneak click with an empty hand to clear."]
+        add_tip_info(shift, ls)
+    } else if h == ts_hash(BLK_INTERFACE) {
+        let ls: [str; 1] = ["Exposes a connected Inventory Connector to hoppers and cables."]
+        add_tip_info(shift, ls)
+    } else if h == ts_hash(BLK_FILING_CABINET) {
+        let ls: [str; 1] = ["Stores up to 512 unstackable items of one type."]
+        add_tip_info(shift, ls)
+    } else if h == ts_hash(BLK_PROXY) {
+        let ls: [str; 1] = ["Extends the face of the block it points at."]
+        add_tip_info(shift, ls)
+        add_tip_paintable()
+    } else if h == ts_hash(ITM_PAINT_KIT) {
+        let ls: [str; 2] = ["Sneak + Right Click a solid full block to sample.", "Right Click a paintable block to apply."]
+        add_tip_info(shift, ls)
+    } else if h == ts_hash(ITM_WIRELESS_TERMINAL) {
+        let r: i32 = sl[0u64].world.config.wireless_range
+        let ls: [str; 2] = ["Extends your reach for the terminal.", "Reach: ${r} blocks"]
+        add_tip_info(shift, ls)
+    } else if h == ts_hash(ITM_ADV_WIRELESS_TERMINAL) {
+        let r: i32 = sl[0u64].world.config.adv_wireless_range
+        let ls: [str; 3] = [
+            "Sneak + Right Click a terminal to bind it.",
+            "Range: ${r} blocks (beacon within 8 blocks boosts range).",
+            "The terminal's chunk has to be loaded.",
+        ]
+        add_tip_info(shift, ls)
+        if lookup_bound_pos_live(sl[0u64].world.components, ctx.meta_id) is .Some(bp) {
+            add_tip_gray("Bound to (${bp.x}, ${bp.y}, ${bp.z}) in ${dim_label(bp.dim)}")
+        }
+        add_tip_gray("Press [B] to open")
+    } else if h == ts_hash(ITM_ITEM_FILTER) {
+        let ls: [str; 1] = ["Allow filtering multiple items with components."]
+        add_tip_info(shift, ls)
+        if ctrl {
+            let d: SimpleFilterData = lookup_simple_filter_live(sl[0u64].world.components, ctx.meta_id)
+            let any: bool = false
+            for i in 0u64..9u64 {
+                if d.slots[i].hash != 0u64 {
+                    add_tip_gray("- ${ItemCatalog.name_of(sl[0u64].world.catalog, d.slots[i].hash)}")
+                    any = true
+                }
+            }
+            if !any { add_tip_gray("No items") }
+            add_tip_gray(if d.allow_list { "Allow matching" } else { "Reject matching" })
+            if d.match_comp { add_tip_gray("Match components") }
+        } else {
+            let _ = marrow.Ui.tooltip_add_line("Hold CTRL for configuration details.", 0x888888FFu32, marrow.TOOLTIP_STYLE_ITALIC)
+        }
+    } else if h == ts_hash(ITM_POLY_FILTER) {
+        let ls: [str; 1] = ["Only allows items already present in the inventory."]
+        add_tip_info(shift, ls)
+    } else if h == ts_hash(ITM_TAG_FILTER) {
+        let ls: [str; 1] = ["Filter items by item tags."]
+        add_tip_info(shift, ls)
+        if ctrl {
+            let d: TagFilterData = lookup_tag_filter_live(sl[0u64].world.components, ctx.meta_id)
+            if d.tags.is_empty() {
+                add_tip_gray("No tags")
+            } else {
+                for i in 0u64..d.tags.len() {
+                    add_tip_gray("- #${d.tags[i]}")
+                }
+            }
+            add_tip_gray(if d.allow_list { "Allow matching" } else { "Reject matching" })
+        } else {
+            let _ = marrow.Ui.tooltip_add_line("Hold CTRL for configuration details.", 0x888888FFu32, marrow.TOOLTIP_STYLE_ITALIC)
+        }
+    } else if h == ts_hash(ITM_CONFIGURATOR) {
+        let ls: [str; 3] = [
+            "Right Click an inventory to configure filters and priority.",
+            "Left Click a connector to highlight connected blocks.",
+            "In select mode: RMB toggles, LMB selects a box (< 64).",
+        ]
+        add_tip_info(shift, ls)
+    }
 }

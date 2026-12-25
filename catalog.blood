@@ -47,6 +47,10 @@ pub struct ItemCatalog {
     pub by_id28: Map<u32, u64>
     /// Whether a host `VCAT` snapshot has been loaded.
     pub vcat_loaded: bool
+    /// Cached `namespace -> display mod name` populated from `Core.mod_name_for_namespace`.
+    pub mod_names: Map<str, str>
+    /// True once `mod_names` have been queried after `VCAT` load.
+    pub mod_names_loaded: bool
 }
 
 /// Creates a new `ItemCatalog` pre-seeded with `toms_storage`'s 22 items.
@@ -56,6 +60,8 @@ pub fn ItemCatalog.new() -> ItemCatalog {
         by_hash: Map.new<u64, u32>(),
         by_id28: Map.new<u32, u64>(),
         vcat_loaded: false,
+        mod_names: Map.new<str, str>(),
+        mod_names_loaded: false,
     }
     ItemCatalog.seed_defaults(mut c)
     c
@@ -243,6 +249,26 @@ pub fn ItemCatalog.ns_of(c: ItemCatalog, hash: u64) -> str {
     }
 }
 
+/// Records a resolved mod display name for `ns`.
+pub fn ItemCatalog.set_mod_name(mut c: ItemCatalog, ns: str, name: str) {
+    if ns.is_empty() || name.is_empty() { return }
+    c.mod_names.insert(ns.clone(), name.clone())
+}
+
+/// Returns the display mod name for `hash`'s namespace (from `Core.mod_name_for_namespace` cache, with clean defaults).
+pub fn ItemCatalog.mod_name_of(c: ItemCatalog, hash: u64) -> str {
+    let ns: str = ItemCatalog.ns_of(c, hash)
+    if c.mod_names.lookup(ns) is .Some(nm) {
+        return nm
+    }
+    if ns == RES_NS { "Tom's Simple Storage" } else if ns == "minecraft" { "Minecraft" } else { ns }
+}
+
+/// Returns the lowercase display mod name for `hash`'s namespace.
+pub fn ItemCatalog.mod_name_lower_of(c: ItemCatalog, hash: u64) -> str {
+    ascii_lower(ItemCatalog.mod_name_of(c, hash))
+}
+
 /// Returns the catalog sort order index for `hash` (`std.u32.MAX` when unknown).
 pub fn ItemCatalog.order_of(c: ItemCatalog, hash: u64) -> u32 {
     match c.by_hash.lookup(hash) {
@@ -271,17 +297,16 @@ pub fn ItemCatalog.stack_from_handle(c: ItemCatalog, h: marrow.StackHandle) -> I
     ItemStack.from_handle(h)
 }
 
-/// Tag membership store loaded from `MTAG` v1, paired with a known tag-name table.
-///
-/// Note (GAP-06): `MTAG` v1 only exports `xxh64` tag hashes without tag ID strings.
-/// `known_names` stores tag names added by callers or future `Data.tag_ids` / `MTAG` v2.
+/// Tag membership store loaded from `MTAG` v1, paired with tag-name strings from `Data.tag_ids`.
 pub struct TagIndex {
     /// Compiled CSR tag membership store (block + item tags).
     pub store: craft.TagStore
-    /// Known `tag_hash -> "ns:path"` names (populated for mod tags and tests; full list awaits GAP-06).
+    /// Known `tag_hash -> "ns:path"` names (populated from `Data.tag_ids`, mod tags, and tests).
     pub names: Map<u64, str>
     /// Whether host `MTAG` v1 has been loaded.
     pub loaded: bool
+    /// Whether host `Data.tag_ids` names have been loaded.
+    pub names_loaded: bool
 }
 
 /// Creates an empty `TagIndex` seeded with `toms_storage`'s own tag names.
@@ -290,6 +315,7 @@ pub fn TagIndex.new() -> TagIndex {
         store: craft.TagStore.new(),
         names: Map.new<u64, str>(),
         loaded: false,
+        names_loaded: false,
     }
     TagIndex.register_name(mut ti, "toms_storage:trims")
     TagIndex.register_name(mut ti, "toms_storage:remote_activate")
@@ -305,6 +331,41 @@ pub fn TagIndex.register_name(mut ti: TagIndex, tag_id: str) {
     if !ti.names.contains(h) {
         ti.names.insert(h, tag_id.clone())
     }
+}
+
+/// Splits a newline-delimited UTF-8 `"ns:path\n"` buffer (from `Data.tag_ids` / `Data.entry_tags`) into valid IDs.
+pub fn parse_newline_ids(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = raw.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw[i] == '\n' || raw[i] == '\r' {
+            if i > start {
+                let s: str = std.text.from_utf8_slice(raw[start..i]) ?? ""
+                if !s.is_empty() && is_valid_mc_id(s) {
+                    out.push(move s)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Registers every valid `"ns:path"` tag name from a newline-delimited `Data.tag_ids` buffer.
+pub fn TagIndex.load_tag_ids_lines(mut ti: TagIndex, raw: [u8]) -> u32 {
+    let ids: Vec<str> = parse_newline_ids(raw)
+    let added: u32 = 0u32
+    for i in 0u64..ids.len() {
+        let h: u64 = prim.id_hash_full(ids[i])
+        if !ti.names.contains(h) {
+            ti.names.insert(h, ids[i].clone())
+            added += 1u32
+        }
+    }
+    added
 }
 
 /// Loads block and item tag entries from an `MTAG` v1 blob.
@@ -435,6 +496,19 @@ pub struct CraftMatch {
     pub output: ItemStack
     /// Per-grid-slot (`0..9`) remainder item hash (`0` when none).
     pub remainders: [u64; 9]
+    /// Per-grid-slot (`0..9`) exact remainder stack (including `meta_id` and `count`).
+    pub rem_stacks: [ItemStack; 9]
+}
+
+/// Builds `rem_stacks` from plain `[u64; 9]` remainder item hashes.
+pub fn rem_stacks_from_hashes(rems: [u64; 9]) -> [ItemStack; 9] {
+    let out: [ItemStack; 9] = [ItemStack.empty(); 9]
+    for i in 0u64..9u64 {
+        if rems[i] != 0u64 {
+            out[i] = ItemStack.new(rems[i], 0u32, 1i64)
+        }
+    }
+    out
 }
 
 /// In-memory 3x3 crafting recipe book populated from `MRC2` v2.
@@ -476,7 +550,7 @@ pub fn RecipeBook.add(mut rb: RecipeBook, move r: CraftRecipe) {
 }
 
 /// Returns the standard vanilla crafting remainder item hash for `item_hash` (for example
-/// `water_bucket -> bucket`), used when `MRC2` leaves `remaining_item == 0` (see GAP-10).
+/// `water_bucket -> bucket`), used by offline `RecipeBook` matching when `MRC2` leaves `remaining_item == 0`.
 pub fn default_crafting_remainder(item_hash: u64) -> u64 {
     if item_hash == mc_hash("water_bucket")
         || item_hash == mc_hash("lava_bucket")
@@ -713,6 +787,7 @@ pub fn RecipeBook.match_grid(rb: RecipeBook, grid: [ItemStack; 9], tags: TagInde
                         recipe_idx: i.to_u32(),
                         output: ItemStack.new(rb.recipes[i].out_hash, 0u32, rb.recipes[i].out_count),
                         remainders: rems,
+                        rem_stacks: rem_stacks_from_hashes(rems),
                     })
                 }
             }
@@ -723,6 +798,7 @@ pub fn RecipeBook.match_grid(rb: RecipeBook, grid: [ItemStack; 9], tags: TagInde
                     recipe_idx: i.to_u32(),
                     output: ItemStack.new(rb.recipes[i].out_hash, 0u32, rb.recipes[i].out_count),
                     remainders: rems,
+                    rem_stacks: rem_stacks_from_hashes(rems),
                 })
             }
         }
@@ -812,8 +888,7 @@ pub fn is_shulker_box_id(id: str) -> bool {
 
 /// Classifies a vanilla blockstate name into `VanillaContainerInfo`.
 ///
-/// Note (GAP-01): exists because `WorldRead` does not yet expose `port_slot_count` / `port_info`
-/// to distinguish empty containers from non-containers or read exact slot counts generically.
+/// Used by offline `MemTsRead` unit tests; live `mc264` queries `WorldRead.port_info` directly.
 pub fn vanilla_container_info(state_name: str, face: u8) -> VanillaContainerInfo {
     let id: str = parse_block_state_id(state_name)
     if is_vanilla_chest_id(id) {

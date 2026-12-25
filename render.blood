@@ -125,41 +125,6 @@ pub fn build_cable_mesh_v32(conn_mask: u8) -> mesh.Vertex32Builder {
     b
 }
 
-priv fn ensure_cable_texture(mut rc: TsRenderCache) needs { marrow.Assets, marrow.Gpu } {
-    if rc.tex_attempted { return }
-    rc.tex_attempted = true
-    let ph: u64 = std.hash.xxh64(CABLE_TEX_PATH, 0u64)
-    let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
-    let got: i64 = marrow.Assets.read_asset(ph, mut buf.view_of_mut())
-    if got <= 0i64 || got.to_u64() > buf.len() { return }
-    try {
-        let img: image.RgbaImage = image.decode_png_rgba8(buf.view_of()[0u64..got.to_u64()])?
-        if img.width > 0u32 && img.height > 0u32 && img.width <= 256u32 && img.height <= 256u32 {
-            rc.cable_tex_id = marrow.Gpu.texture_upload_rgba8(img.width, img.height, img.pixels.view_of(), 0u32)
-        }
-    } catch {
-        std.Malformed { .. } => {},
-    }
-}
-
-priv fn ensure_cable_mesh(mut rc: TsRenderCache, mask: u8) -> u32 needs { marrow.Gpu } {
-    let mu: u64 = (mask & 0x3Fu8).to_u64()
-    if rc.cable_meshes[mu] != 0u32 {
-        return rc.cable_meshes[mu]
-    }
-    let b: mesh.Vertex32Builder = build_cable_mesh_v32(mask)
-    if b.verts.is_empty() || b.indices.is_empty() { return 0u32 }
-    let ah: u64 = std.hash.xxh64("tomsstorage:cable_v32_${mu}", 0u64)
-    let mid: u32 = marrow.Gpu.mesh_upload_v32(ah, b.verts.view_of(), b.indices.view_of(), 0u32)
-    if mid != 0u32 {
-        if rc.cable_tex_id != 0u32 {
-            let _ = marrow.Gpu.mesh_set_texture(mid, rc.cable_tex_id)
-        }
-        rc.cable_meshes[mu] = mid
-    }
-    mid
-}
-
 priv fn push_seg(
     mut out: Vec<marrow.BeamSegment>,
     cam: marrow.CameraPose,
@@ -191,9 +156,7 @@ pub fn push_wire_box(
     width_px: f32,
     xray: bool,
 ) {
-    // Note: BEAM_XRAY_DASH is a stipple flag; true depth-test disable awaits GAP-10.
-    let _xray: bool = xray
-    let fl: u16 = marrow.BEAM_PIXEL_WIDTH
+    let fl: u16 = if xray { marrow.BEAM_PIXEL_WIDTH | marrow.BEAM_NO_DEPTH } else { marrow.BEAM_PIXEL_WIDTH }
     push_seg(mut out, cam, x0, y0, z0, x1, y0, z0, rgba, width_px, fl)
     push_seg(mut out, cam, x1, y0, z0, x1, y0, z1, rgba, width_px, fl)
     push_seg(mut out, cam, x1, y0, z1, x0, y0, z1, rgba, width_px, fl)
@@ -219,54 +182,10 @@ pub fn submit_world_render(
     let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
     let draws: u32 = 0u32
 
-    // 1. Dynamic 6-way cable meshes grouped by `conn_mask` (0..64).
-    let used_masks: u64 = 0u64
-    for i in 0u64..w.nodes.len() {
-        let p: Pos3 = w.nodes[i].pos
-        if p.dim != cam.dim { continue }
-        if !BlockKind.renders_cable_mesh(w.nodes[i].kind) { continue }
-        let dx: f64 = (p.x.to_f64() + 0.5f64) - cam.x
-        let dy: f64 = (p.y.to_f64() + 0.5f64) - cam.y
-        let dz: f64 = (p.z.to_f64() + 0.5f64) - cam.z
-        if dx * dx + dy * dy + dz * dz > RENDER_MAX_DIST_SQ { continue }
-        let m: u64 = (w.nodes[i].conn_mask & 0x3Fu8).to_u64()
-        used_masks = used_masks | (1u64 << m)
-    }
-    if used_masks != 0u64 {
-        ensure_cable_texture(mut rc)
-        for m in 0u64..64u64 {
-            if (used_masks & (1u64 << m)) == 0u64 { continue }
-            let mid: u32 = ensure_cable_mesh(mut rc, m.to_u8())
-            if mid == 0u32 { continue }
-            rc.inst_scratch.clear()
-            for i in 0u64..w.nodes.len() {
-                let p: Pos3 = w.nodes[i].pos
-                if p.dim != cam.dim { continue }
-                if !BlockKind.renders_cable_mesh(w.nodes[i].kind) { continue }
-                if (w.nodes[i].conn_mask & 0x3Fu8).to_u64() != m { continue }
-                let dx: f64 = (p.x.to_f64() + 0.5f64) - cam.x
-                let dy: f64 = (p.y.to_f64() + 0.5f64) - cam.y
-                let dz: f64 = (p.z.to_f64() + 0.5f64) - cam.z
-                if dx * dx + dy * dy + dz * dz > RENDER_MAX_DIST_SQ { continue }
-                let (bl, sl) = marrow.WorldRead.light_at(p.dim, p.x, p.y, p.z)
-                let inst: marrow.MeshInstance = marrow.MeshInstance.identity()
-                inst.rel_pos_sx = [
-                    (p.x.to_f64() - cam.x).to_f32(),
-                    (p.y.to_f64() - cam.y).to_f32(),
-                    (p.z.to_f64() - cam.z).to_f32(),
-                    1.0f32,
-                ]
-                inst.rgba_le = if rc.cable_tex_id != 0u32 { 0xFFFF_FFFFu32 } else { marrow.pack_rgba_le(0x8F6B3EFFu32) }
-                inst.light_mat = [bl, sl, 0u8, 0u8]
-                rc.inst_scratch.push(inst)
-            }
-            if !rc.inst_scratch.is_empty() {
-                marrow.Gpu.mesh_draw_instanced(mid, rc.inst_scratch.view_of())
-                draws += 1u32
-            }
-        }
-    }
-
+    // 1. 6-way cable and cable-connector geometry is now chunk-baked directly by Minecraft
+    //    via MBSP boolean block-state properties (down/up/north/south/west/east) and upstream
+    //    multipart blockstates, and replaced cleanly by Gpu.set_block_mimic when painted.
+    //    Skipping duplicate batch3d cable draws avoids z-fighting and preserves AO/lighting.
     // 2. Wireframe outlines for Wireless Terminal and Inventory Configurator.
     rc.line_scratch.clear()
     if wireless_target is .Some(tp) {
@@ -286,7 +205,7 @@ pub fn submit_world_render(
         ItemStack.empty()
     }
     if !ItemStack.is_empty(cfg_stack) {
-        let cd: ConfiguratorData = lookup_configurator(w.components, cfg_stack.key.meta_id)
+        let cd: ConfiguratorData = lookup_configurator_live(w.components, cfg_stack.key.meta_id)
         if cd.selecting || cd.show_inv_box {
             for i in 0u64..cd.selection.len() {
                 let sp: Pos3 = cd.selection[i]
@@ -294,7 +213,14 @@ pub fn submit_world_render(
                 let x: f64 = sp.x.to_f64()
                 let y: f64 = sp.y.to_f64()
                 let z: f64 = sp.z.to_f64()
-                push_wire_box(mut rc.line_scratch, cam, x, y, z, x + 1.0f64, y + 1.0f64, z + 1.0f64, 0xFFFFFF99u32, 2.0f32, false)
+                push_wire_box(mut rc.line_scratch, cam, x, y, z, x + 1.0f64, y + 1.0f64, z + 1.0f64, 0xFFFFFFB0u32, 2.0f32, true)
+            }
+            if cd.mass_select && cd.box_start.dim == cam.dim {
+                let sx: f64 = cd.box_start.x.to_f64()
+                let sy: f64 = cd.box_start.y.to_f64()
+                let sz: f64 = cd.box_start.z.to_f64()
+                push_wire_box(mut rc.line_scratch, cam, sx - 0.008f64, sy - 0.008f64, sz - 0.008f64,
+                    sx + 1.008f64, sy + 1.008f64, sz + 1.008f64, 0xFFFF00FFu32, 2.5f32, true)
             }
             if cd.is_bound && cd.bound.dim == cam.dim {
                 let x: f64 = cd.bound.x.to_f64()

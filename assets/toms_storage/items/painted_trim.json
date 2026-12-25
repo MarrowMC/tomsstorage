@@ -1,6 +1,6 @@
 {
   "model": {
-    "type": "minecraft:model",
+    "type": "marrow:retextured",
     "model": "toms_storage:block/trim"
   }
 }
