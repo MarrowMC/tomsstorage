@@ -1153,8 +1153,11 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.W
             let _ = marrow.WorldWrite.port_unregister(op.pos.dim, op.pos.x, op.pos.y, op.pos.z, op.face, marrow.PORT_DOMAIN_ITEM)
         }
         sl[0u64].owned_ports.clear()
-        let _ = marrow.Gpu.clear_block_mimics()
-        TsRenderCache.destroy(mut sl[0u64].render)
+        // Dedicated servers have no `Gpu` service: calling it there traps and skips the rest.
+        if (marrow.Core.host_caps_mask() & marrow.CALLER_CAP_GPU) != 0u64 {
+            let _ = marrow.Gpu.clear_block_mimics()
+            TsRenderCache.destroy(mut sl[0u64].render)
+        }
         TsUiState.reset_screen(mut sl[0u64].ui)
         marrow.Save.cfg_set(CFG_ACTIVE_SCREEN, "0")
         marrow.state_release<TsStateBox>(move lease)
