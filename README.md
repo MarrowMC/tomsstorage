@@ -8,7 +8,7 @@ Clean-room, **unofficial** [Marrow](https://marrowmc.com) port of [Tom's Simple 
 
 ## Status
 
-**`v0.0.2` shipped (100% parity with upstream `2.13.0`, 0 remaining, 0 blocked).**
+**`v0.0.3` shipped (100% parity with upstream `2.13.0`, 0 remaining, 0 blocked).**
 
 All 15 blocks, 22 items, 1 creative tab, 1 rebindable keybind, 8 native Minecraft pixel-art GUIs, 25 recipes, 15 loot tables, 5 advancements, 7 tags, 7 localizations, and 15 configuration options are implemented in Blood under the `tomsstorage` package with the exact upstream `toms_storage` Minecraft resource namespace. See [`PARITY.md`](PARITY.md) and [`CHANGELOG.md`](CHANGELOG.md).
 
