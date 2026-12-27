@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-27 v0.0.3
+
+### Highlights
+
+- A dedicated server shuts the mod down cleanly, without an error and without skipping the rest of the shutdown. ([#4](https://github.com/MarrowMC/tomsstorage/pull/4))
+
+**Full Changelog**: https://github.com/MarrowMC/tomsstorage/compare/v0.0.2...v0.0.3
+
 ## 2026-12-26 v0.0.2
 
 ### Highlights
