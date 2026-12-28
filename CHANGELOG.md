@@ -5,6 +5,7 @@
 ### Highlights
 
 - A dedicated server shuts the mod down cleanly, without an error and without skipping the rest of the shutdown. ([#4](https://github.com/MarrowMC/tomsstorage/pull/4))
+- Connections to other mods are cleared when a world is loaded again, so no old ones are left behind. ([#7](https://github.com/MarrowMC/tomsstorage/pull/7))
 
 **Full Changelog**: https://github.com/MarrowMC/tomsstorage/compare/v0.0.2...v0.0.3
 
