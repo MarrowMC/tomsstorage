@@ -2832,6 +2832,13 @@
     },
     {
       "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      }
+    },
+    {
+      "method": "POST",
       "path": "/act",
       "body": {
         "type": "type_text",
@@ -2892,6 +2899,13 @@
       "button": 0,
       "action": "tap",
       "timeout_ms": 5000
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      }
     },
     {
       "method": "POST",
@@ -2958,6 +2972,13 @@
     },
     {
       "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      }
+    },
+    {
+      "method": "POST",
       "path": "/act",
       "body": {
         "type": "type_text",
@@ -3018,6 +3039,13 @@
       "button": 0,
       "action": "tap",
       "timeout_ms": 5000
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      }
     },
     {
       "method": "POST",
@@ -3239,6 +3267,13 @@
       "button": 0,
       "action": "tap",
       "timeout_ms": 5000
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      }
     },
     {
       "method": "POST",
@@ -5929,7 +5964,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 8
+        "ticks": 3
       }
     },
     {
