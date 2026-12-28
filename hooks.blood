@@ -1166,13 +1166,17 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.W
 }
 
 /// Loads persisted `TSAV` v1 world state and strictly clears any transient screen state (no ghost screens).
-pub fn on_world_load() -> bool needs { marrow.Core, marrow.Data, marrow.Save } {
+pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Data, marrow.Save } {
     let .Some(lease) = marrow.state_claim<TsStateBox>(new_live_box) else { return false }
     defer marrow.state_release<TsStateBox>(move lease)
     let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
     sl[0u64].sessions = Map.new<u32, PlayerSession>()
     sl[0u64].local_screen_pid = 0u32
     clear_pending_slots(mut sl[0u64])
+    for i in 0u64..sl[0u64].owned_ports.len() {
+        let op: OwnedPort = sl[0u64].owned_ports[i]
+        let _ = marrow.WorldWrite.port_unregister(op.pos.dim, op.pos.x, op.pos.y, op.pos.z, op.face, marrow.PORT_DOMAIN_ITEM)
+    }
     sl[0u64].owned_ports.clear()
     sl[0u64].last_block_change_seq = 0u64
     sl[0u64].pending_mimics.clear()
@@ -2468,27 +2472,36 @@ pub fn on_block_attack() needs { marrow.Core, marrow.Data, marrow.WorldRead, mar
     marrow.Core.cancel_event()
 }
 
+priv fn reply_port_io_empty(op: u8) needs { marrow.WorldWrite } {
+    if op == marrow.PORT_IO_OP_QUERY {
+        let empty: [marrow.PortSlotView; 0] = []
+        let _ = marrow.port_io_reply_slots(0u32, empty)
+    } else {
+        let _ = marrow.port_io_reply_amount(0i64)
+    }
+}
+
 /// Handles synchronous multi-slot dynamic `PortBus` I/O (vanilla hoppers, droppers, and cross-mod `PortBus`)
 /// for `inventory_connector`, `inventory_interface`, `filing_cabinet`, `open_crate`, and `inventory_proxy`.
 pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let .Some(req) = marrow.WorldWrite.port_io_request() else { return }
     if req.domain != marrow.PORT_DOMAIN_ITEM {
-        let _ = marrow.port_io_reply_amount(0i64)
+        reply_port_io_empty(req.op)
         return
     }
     let .Ready { lease } = marrow.state_try_claim<TsStateBox>() else {
-        let _ = marrow.port_io_reply_amount(0i64)
+        reply_port_io_empty(req.op)
         return
     }
     defer marrow.state_release<TsStateBox>(move lease)
     let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
     let pos: Pos3 = pos3(req.dim, req.x, req.y, req.z)
     let .Some(kind) = TsWorld.kind_at(sl[0u64].world, pos) else {
-        let _ = marrow.port_io_reply_amount(0i64)
+        reply_port_io_empty(req.op)
         return
     }
     if kind != .Connector && kind != .Interface && kind != .FilingCabinet && kind != .OpenCrate && kind != .Proxy {
-        let _ = marrow.port_io_reply_amount(0i64)
+        reply_port_io_empty(req.op)
         return
     }
     let qf: u8 = if req.query_face < 6u8 { req.query_face } else { FACE_NONE }
@@ -2496,7 +2509,7 @@ pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, ma
         resolve_network_inventory(sl[0u64].world, pos, pos, qf)
     }
     if !ok || eps.is_empty() {
-        let _ = marrow.port_io_reply_amount(0i64)
+        reply_port_io_empty(req.op)
         return
     }
 

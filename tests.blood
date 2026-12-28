@@ -1609,3 +1609,71 @@ test "simhost_shutdown_skips_gpu_on_dedicated_server" {
     }
     marrow.sim_close(move sim)
 }
+
+test "issue_6_world_load_unregisters_owned_ports_and_empty_query_replies_slots" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let p: Pos3 = pos3(0i32, 4i32, 64i32, 4i32)
+    let key: marrow.PortEndpointKey = marrow.port_endpoint_key(p.dim, p.x, p.y, p.z, FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+
+    provide { marrow.SimHost(sim) } {
+        // 1. Empty QUERY before state exists (uninitialized) replies with 0 total slots and empty page.
+        let q0: marrow.PortIoRequest = marrow.port_io_request_empty()
+        q0.op = marrow.PORT_IO_OP_QUERY
+        q0.domain = marrow.PORT_DOMAIN_ITEM
+        q0.x = p.x; q0.y = p.y; q0.z = p.z
+        q0.amount = 16i64
+        marrow.sim_set_port_io_request(sim, .Some(q0))
+        on_port_io()
+        let .Some(r0) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert r0.amount_or_total == 0i64 && r0.slots.len() == 0u64
+
+        // 2. Register an owned PortBus endpoint, then reload an empty world: endpoint is unregistered and cleared.
+        on_init()
+        if marrow.state_try_claim<TsStateBox>() is .Ready { lease } {
+            let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+            sync_portbus_for_node(mut sl[0u64], p, .Connector, true)
+            assert sl[0u64].owned_ports.len() == 1u64
+            marrow.state_release<TsStateBox>(move lease)
+        } else {
+            assert false
+        }
+        assert marrow.sim_port_get(sim, key).is_some()
+
+        assert on_world_load()
+        assert marrow.sim_port_get(sim, key).is_none()
+        if marrow.state_try_claim<TsStateBox>() is .Ready { lease } {
+            let sl: [TsLiveState] = std.Box.view_of_mut<TsLiveState>(mut lease.value.inner)
+            assert sl[0u64].owned_ports.len() == 0u64
+            // Re-registering at the same coordinate succeeds cleanly.
+            sync_portbus_for_node(mut sl[0u64], p, .Connector, true)
+            assert sl[0u64].owned_ports.len() == 1u64
+            marrow.state_release<TsStateBox>(move lease)
+        } else {
+            assert false
+        }
+        assert marrow.sim_port_get(sim, key).is_some()
+
+        // 3. Empty QUERY on wrong domain and on missing node both reply with (0, []).
+        let q_dom: marrow.PortIoRequest = marrow.port_io_request_empty()
+        q_dom.op = marrow.PORT_IO_OP_QUERY
+        q_dom.domain = marrow.PORT_DOMAIN_FLUID
+        q_dom.amount = 16i64
+        marrow.sim_set_port_io_request(sim, .Some(q_dom))
+        on_port_io()
+        let .Some(r_dom) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert r_dom.amount_or_total == 0i64 && r_dom.slots.len() == 0u64
+
+        let q_miss: marrow.PortIoRequest = marrow.port_io_request_empty()
+        q_miss.op = marrow.PORT_IO_OP_QUERY
+        q_miss.domain = marrow.PORT_DOMAIN_ITEM
+        q_miss.x = 99i32; q_miss.y = 64i32; q_miss.z = 99i32
+        q_miss.amount = 16i64
+        marrow.sim_set_port_io_request(sim, .Some(q_miss))
+        on_port_io()
+        let .Some(r_miss) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+        assert r_miss.amount_or_total == 0i64 && r_miss.slots.len() == 0u64
+
+        on_shutdown()
+    }
+}
