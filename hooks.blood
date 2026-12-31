@@ -352,6 +352,9 @@ priv fn ensure_host_data(mut st: TsLiveState) needs { marrow.Core, marrow.Data }
             if prim.decode_hex_bytes(hb) is .Some(raw) {
                 let _ = TagIndex.load_mtag(mut st.world.tags, raw.view_of())
             }
+        } else if hx.is_empty() {
+            let raw: Vec<u8> = host_tag_table()
+            let _ = TagIndex.load_mtag(mut st.world.tags, raw.view_of())
         }
     }
     if !st.world.tags.names_loaded {
