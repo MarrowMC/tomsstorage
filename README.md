@@ -25,7 +25,7 @@ All 15 blocks, 22 items, 1 creative tab, 1 rebindable keybind, 8 native Minecraf
 - **Marrow mod ID / Blood package:** `tomsstorage`
 - **Minecraft resource namespace:** `toms_storage` (preserved verbatim from upstream)
 - **Target Minecraft version:** `26.4.1`
-- **Marrow SDK:** `^0.3.8` (verified on snapshot `40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`)
+- **Marrow SDK:** `^0.3.9` (verified on `v0.3.29`)
 - **Category:** `tech`
 - **Upstream pinned commit:** `1f77614b58ebfebb189c5634d840fcd9eddbc8f8` (`snapshot` branch, `2.13.0`, MIT)
 
